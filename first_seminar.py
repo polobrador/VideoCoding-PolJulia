@@ -40,44 +40,29 @@ class ColorTranslator:
 INPUT_IMAGE = "images/input.jpeg"
 OUTPUT_DIR = Path("images")
 
-OUTPUT_DIR.mkdir(exist_ok=True)
-
-image = cv2.imread(INPUT_IMAGE)
-
-img_yuv = cv2.cvtColor(image, cv2.COLOR_BGR2YUV)
-y, u, v = cv2.split(img_yuv) 
-U_blur = cv2.GaussianBlur(u, (0, 0), sigmaX=15)
-V_blur = cv2.GaussianBlur(v, (0, 0), sigmaX=15)
-Y_blur = cv2.GaussianBlur(y, (0, 0), sigmaX=15)
-
-chroma_blurred = cv2.merge([y, U_blur, V_blur])
-luma_blurred = cv2.merge([Y_blur, u, v])
-
-chroma_result = cv2.cvtColor(chroma_blurred, cv2.COLOR_YUV2BGR)
-luma_result = cv2.cvtColor(luma_blurred, cv2.COLOR_YUV2BGR)
-
-
-cv2.imwrite(str(OUTPUT_DIR / "chroma_blurred.jpeg"), chroma_result)
-cv2.imwrite(str(OUTPUT_DIR / "luma_blurred.jpeg"), luma_result)
 
 
 
 #EXERCISE 4:
-def resize(image, output_dir, ratio):
+def resize(image, output_dir, ratio):     #Changes applied in ex.10
+  if ratio <= 0:
+    raise ValueError("Ratio must be positive")
+  
+  output_dir = Path(output_dir)
+  output_dir.mkdir(parents=True, exist_ok=True)
 
-  subprocess.run(["ffmpeg", "-i", image, "-vf", f"scale=iw*{ratio}:ih*{ratio}", str(output_dir / f"resized_{ratio}.jpeg")])
+  subprocess.run(["ffmpeg", "-y", "-i", image, "-vf", f"scale=iw*{ratio}:ih*{ratio}", str(output_dir / f"resized_{ratio}.jpeg")], check=True)
 
-resize("images/input.jpeg", Path("images"), 0.5)
-resize("images/input.jpeg", Path("images"), 0.25)
-resize("images/input.jpeg", Path("images"), 0.125)
 
-def resize_sws(image, output_dir, ratio):
+def resize_sws(image, output_dir, ratio): #Changes applied in ex.10
+    if ratio <= 0:
+        raise ValueError("Ratio must be positive")
 
-  subprocess.run(["ffmpeg", "-i", image, "-vf", f"scale=iw*{ratio}:ih*{ratio}", "-sws_flags", "lanczos", str(output_dir / f"resized_{ratio}_sws.jpeg")])
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
 
-resize_sws("images/input.jpeg", Path("images"), 0.5)
-resize_sws("images/input.jpeg", Path("images"), 0.25)
-resize_sws("images/input.jpeg", Path("images"), 0.125)
+    subprocess.run(["ffmpeg", "-y", "-i", str(image), "-vf", f"scale=iw*{ratio}:ih*{ratio}:flags=lanczos", str(output_dir / f"resized_{ratio}_sws.jpeg")], check=True)
+
 
 
 #EXERCISE 5:
@@ -113,8 +98,11 @@ class dct:
     [49, 64, 78, 87, 103, 121, 120, 101],
     [72, 92, 95, 98, 112, 100, 103, 99]
     ])
-
+    
+    @staticmethod
     def quantization_matrix(quality):
+        if not 1 <= quality <= 100:                                 #Added in ex.10
+            raise ValueError("Quality must be between 1 and 100")
         #scaling factor (based on quality factor from 1 to 100) defined by IJG (the traditionally used)          #quality 50: original quantization matrix
         
         if quality < 50:        #If quality is small, scalling factor is bigger (more info discarded --> stronger compression)
@@ -126,7 +114,8 @@ class dct:
                                                                   #use floor, np.round() round to nearest even int
         new_quant_matrix = np.clip(new_quant_matrix, 1, 255).astype(np.uint8) #ensure all values between 1 and 255 (assuming 8 bit quantization)
         return new_quant_matrix
-            
+    
+    @staticmethod         
     def encode(block, quantization_matrix):
         # First: transform vertically (rows)
         temp = scipy.fftpack.dct(block, axis=0, norm='ortho')
@@ -136,7 +125,7 @@ class dct:
 
         return np.round(dct_coeffs/quantization_matrix) #Add quantization
 
-
+    @staticmethod
     def decode(arr, quantization_matrix):
         dequantized = arr * quantization_matrix
 
@@ -152,23 +141,21 @@ def rle_encode(s: list) -> list:
     i = 0
 
     while i < n:
-
-        # Count occurrences of current character
         count = 1
-        while i < n - 1 and s[i] == s[i + 1]:
+
+        while i < n - 1 and s[i] == s[i + 1] == 0:
             count += 1
             i += 1
 
-        # Append character and its count to result list
         if count > 1:
-            vec = [s[i], count]
-            result.append(vec)
+            result.append([0, count])
         else:
             result.append(s[i])
-            
+
         i += 1
 
     return result
+
 
 def rle_decode(s: list) -> list:
     result = []
@@ -186,8 +173,8 @@ def rle_decode(s: list) -> list:
 
 #EXERCISE 8:
 def jpeg_encode(image, q_factor):
-    img_yuv = cv2.cvtColor(image, cv2.COLOR_BGR2YUV)
-    y, u, v = cv2.split(img_yuv)
+    img_yuv = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+    y, Cr, Cb = cv2.split(img_yuv)
     
     # Pad the luminance channel to multiples of 8 to account for shape
     h, w = y.shape
@@ -209,9 +196,9 @@ def jpeg_encode(image, q_factor):
         rle = rle_encode(ordered)
         encoded.append(rle)
 
-    return encoded, u, v
+    return encoded, Cr, Cb
 
-def jpeg_decode(encoded, u, v, q_factor, image_shape):
+def jpeg_decode(encoded, Cr, Cb, q_factor, image_shape):
     height, width = image_shape[:2]
 
     h = height + (-height % 8)
@@ -228,15 +215,17 @@ def jpeg_decode(encoded, u, v, q_factor, image_shape):
         block = dct.decode(ordered, q_matrix)
         row = (index // blocks_per_row) * 8
         col = (index % blocks_per_row) * 8
+        block = np.clip(np.rint(block), 0, 255).astype(np.uint8)        #Added in ex. 10
         decoded_y[row:row + 8, col:col + 8] = block
         index += 1
 
      # Remove padding
+     
     decoded_y = decoded_y[:height, :width]
 
 
-    img_yuv = cv2.merge([decoded_y, u, v])
-    image = cv2.cvtColor(img_yuv, cv2.COLOR_YUV2BGR)
+    img_yuv = cv2.merge([decoded_y, Cr, Cb])
+    image = cv2.cvtColor(img_yuv, cv2.COLOR_YCrCb2BGR)
     return image    
 
 def calculate_psnr(original, decoded):
@@ -245,39 +234,71 @@ def calculate_psnr(original, decoded):
         (original.astype(np.float64) - decoded.astype(np.float64)) ** 2
     )
     if mse == 0:
-       return float("inf")
+       return float("inf")          #Added in ex.10
 
     return 10 * np.log10((255.0 ** 2) / mse)
 
 #EXERCISE 9:
-class dwt:    
-    def encode(block, quantization_matrix):
-        LL, (LH, HL, HH) = pywt.dwt2(block, 'haar')
-        subbands = [LL, LH, HL, HH]
-        # Quantize coefficients
-        LL = np.round(LL / quantization_matrix)
-        LH = np.round(LH / quantization_matrix)
-        HL = np.round(HL / quantization_matrix)
-        HH = np.round(HH / quantization_matrix)
+class dwt:
 
-        encoded = LL, (LH, HL, HH)
+    @staticmethod
+    def encode(block, q_factor):
+
+        LL, (LH, HL, HH) = pywt.dwt2(block, "haar")
+
+        Q_LL = 4 * q_factor         #Changed quantization in ex.10
+        Q_LH = 8 * q_factor
+        Q_HL = 8 * q_factor
+        Q_HH = 16 * q_factor
+
+        subbands = [LL, LH, HL, HH]
+
+        encoded = [np.round(LL / Q_LL).astype(int), np.round(LH / Q_LH).astype(int), np.round(HL / Q_HL).astype(int), np.round(HH / Q_HH).astype(int)]
+
         return subbands, encoded
 
+    @staticmethod
+    def decode(encoded, q_factor):
 
-    def decode(coeffs, quantization_matrix):
-        # Extract coefficients
-        LL, (LH, HL, HH) = coeffs
+        LL, LH, HL, HH = encoded
 
-        # Dequantize
-        LL = LL * quantization_matrix
-        LH = LH * quantization_matrix
-        HL = HL * quantization_matrix
-        HH = HH * quantization_matrix
+        LL = LL * (4 * q_factor)        #Quantization changed in ex.10
+        LH = LH * (8 * q_factor)
+        HL = HL * (8 * q_factor)
+        HH = HH * (16 * q_factor)
 
-        reconstructed = pywt.idwt2((LL, (LH, HL, HH)), 'haar')
-
-        return reconstructed
+        return pywt.idwt2((LL, (LH, HL, HH)), "haar")
 
 
+if __name__ == "__main__":
+    # EXERCISE 3: Chroma and luma blurring
+    OUTPUT_DIR.mkdir(exist_ok=True)
 
-    
+    image = cv2.imread(INPUT_IMAGE)
+    if image is None:
+        raise FileNotFoundError(INPUT_IMAGE)
+
+    img_yuv = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+    y, u, v = cv2.split(img_yuv) 
+    U_blur = cv2.GaussianBlur(u, (0, 0), sigmaX=15)
+    V_blur = cv2.GaussianBlur(v, (0, 0), sigmaX=15)
+    Y_blur = cv2.GaussianBlur(y, (0, 0), sigmaX=15)
+
+    chroma_blurred = cv2.merge([y, U_blur, V_blur])
+    luma_blurred = cv2.merge([Y_blur, u, v])
+
+    chroma_result = cv2.cvtColor(chroma_blurred, cv2.COLOR_YCrCb2BGR)
+    luma_result = cv2.cvtColor(luma_blurred, cv2.COLOR_YCrCb2BGR)
+
+
+    cv2.imwrite(str(OUTPUT_DIR / "chroma_blurred.jpeg"), chroma_result)
+    cv2.imwrite(str(OUTPUT_DIR / "luma_blurred.jpeg"), luma_result)
+
+    # EXERCISE 4: Image resizing
+    resize("images/input.jpeg", Path("images"), 0.5)
+    resize("images/input.jpeg", Path("images"), 0.25)
+    resize("images/input.jpeg", Path("images"), 0.125)
+
+    resize_sws("images/input.jpeg", Path("images"), 0.5)
+    resize_sws("images/input.jpeg", Path("images"), 0.25)
+    resize_sws("images/input.jpeg", Path("images"), 0.125)
