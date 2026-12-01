@@ -822,3 +822,203 @@ class RGB(BaseModel):
 Then restart FastAPI. The route should work with this JSON body.
 
 Also update the endpoint path from `/color/rgb_to_yuv` to `/color/rgb-to-yuv` if you want to match the requested API exactly.
+
+# Revisit exercise 2 to understand exercise 5: Understanding an FFmpeg Docker Container
+
+This document summarizes the conversation about creating an FFmpeg Docker image and running containers from it.
+
+## 1. What the original Dockerfile does
+
+```dockerfile
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+ENTRYPOINT ["ffmpeg"]
+```
+
+- `FROM debian:bookworm-slim` starts from a minimal Debian 12 (Bookworm) base image.
+- `RUN ...` updates Debian's package index, installs FFmpeg without recommended optional packages, then removes package-index files to reduce image size.
+- `ENTRYPOINT ["ffmpeg"]` makes FFmpeg the program Docker starts when a container is launched from this image. Arguments supplied after the image name are passed to FFmpeg.
+
+For example:
+
+```bash
+docker run --rm my-ffmpeg -version
+```
+
+is effectively equivalent to running `ffmpeg -version` inside the container.
+
+## 2. Build the Docker image
+
+Create a project directory and put the Dockerfile inside it:
+
+```bash
+mkdir ffmpeg-docker
+cd ffmpeg-docker
+```
+
+Build the image:
+
+```bash
+docker build -t my-ffmpeg .
+```
+
+- `docker build` builds an image.
+- `-t my-ffmpeg` names the image `my-ffmpeg`.
+- `.` uses the current directory as the build context.
+
+Check that the image exists:
+
+```bash
+docker images
+```
+
+## 3. Run a container to perform an FFmpeg task
+
+For example:
+
+```bash
+docker run --rm my-ffmpeg -version
+```
+
+Docker creates a container from the image, starts FFmpeg, passes `-version` to it, and removes the container after it exits because of `--rm`.
+
+To convert a video, make the video directory available inside the container:
+
+```bash
+docker run --rm \
+  -v "$(pwd)/videos:/videos" \
+  my-ffmpeg \
+  -i /videos/input.mp4 \
+  /videos/output.mp4
+```
+
+This mounts the local `videos` directory at `/videos` inside the container. FFmpeg reads `input.mp4` and writes `output.mp4`.
+
+## 4. Image, container, and task: the difference
+
+- **Dockerfile:** instructions used to build an image.
+- **Docker image:** the packaged environment—in this example, Debian plus FFmpeg.
+- **Docker container:** an instance created from the image.
+- **Execute FFmpeg:** launch the FFmpeg program to perform an operation, such as converting or inspecting a video.
+
+You can create multiple containers from the same image. For example, each container could convert a different video. They can also run at the same time.
+
+A container is not inherently limited to one task. It can run multiple processes, but the original Dockerfile is configured to start FFmpeg as its main process. When that process exits, the container normally stops.
+
+## 5. Can a container run without an FFmpeg task?
+
+Yes. A container can stay running even when it is not currently processing media.
+
+However, with this entrypoint:
+
+```dockerfile
+ENTRYPOINT ["ffmpeg"]
+```
+
+starting the container without FFmpeg arguments causes FFmpeg to print an error and exit. The container therefore stops.
+
+One way to keep it alive is to override the entrypoint:
+
+```bash
+docker run -d --name ffmpeg-server \
+  --entrypoint tail my-ffmpeg -f /dev/null
+```
+
+Another way is to change the Dockerfile so it uses a long-running default command instead of starting FFmpeg automatically.
+
+## 6. Understanding `CMD ["tail", "-f", "/dev/null"]`
+
+A Dockerfile can use:
+
+```dockerfile
+CMD ["tail", "-f", "/dev/null"]
+```
+
+`CMD` specifies the default command Docker runs when a container starts, provided it has not been overridden.
+
+The command has three parts:
+
+- `tail`: a Linux utility that normally displays the end of a file.
+- `-f`: means “follow”; keep running and wait for additional content to appear.
+- `/dev/null`: a special device that discards anything written to it and provides no content when read.
+
+Putting them together, `tail -f /dev/null` waits indefinitely for content that will never arrive. The `tail` process keeps running, so Docker considers the container to be running.
+
+This is a common simple technique for keeping a utility container alive while waiting for commands. It is not doing video processing.
+
+## 7. A Dockerfile for a persistent FFmpeg utility container
+
+If the goal is to start a container and run FFmpeg commands inside it later, use:
+
+```dockerfile
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+CMD ["tail", "-f", "/dev/null"]
+```
+
+Build it:
+
+```bash
+docker build -t my-ffmpeg .
+```
+
+Start it in the background:
+
+```bash
+docker run -d --name ffmpeg-server my-ffmpeg
+```
+
+Then run FFmpeg inside the already-running container:
+
+```bash
+docker exec ffmpeg-server ffmpeg -version
+```
+
+For actual video processing, make sure the input and output files are accessible inside the container, usually by mounting a host directory:
+
+```bash
+docker run -d --name ffmpeg-server \
+  -v "$(pwd)/videos:/videos" \
+  my-ffmpeg
+```
+
+Then:
+
+```bash
+docker exec ffmpeg-server ffmpeg \
+  -i /videos/input.mp4 \
+  /videos/output.mp4
+```
+
+Stop the persistent container when you no longer need it:
+
+```bash
+docker stop ffmpeg-server
+```
+
+Remove it:
+
+```bash
+docker rm ffmpeg-server
+```
+
+## 8. Important lifecycle concept
+
+A Docker container stays running while its main process (PID 1) is running.
+
+With the persistent-container Dockerfile above:
+
+- `tail` is the main process.
+- `docker exec` starts FFmpeg as an additional process inside the running container.
+- When FFmpeg finishes, the container remains running because `tail` is still running.
+- When the main process exits or the container is stopped, the container stops.
+
+**In short:** the Docker image provides Debian and FFmpeg. The container provides an isolated runtime environment. `CMD ["tail", "-f", "/dev/null"]` keeps that environment alive so you can run FFmpeg commands in it later.
