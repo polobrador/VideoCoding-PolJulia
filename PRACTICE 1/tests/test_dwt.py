@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from services.jpeg2000.dwt import dwt
+from services.dwt import dwt
 
 
 def test_encode_dimensions():
