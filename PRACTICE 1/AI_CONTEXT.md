@@ -1022,3 +1022,42 @@ With the persistent-container Dockerfile above:
 - When the main process exits or the container is stopped, the container stops.
 
 **In short:** the Docker image provides Debian and FFmpeg. The container provides an isolated runtime environment. `CMD ["tail", "-f", "/dev/null"]` keeps that environment alive so you can run FFmpeg commands in it later.
+
+# JPEG 2000 coedec, since it was not correctly done (5th conversation)
+
+## JPEG 2000 codec
+
+**User:** Create the JPEG 2000 encode and decode functions using the DWT class, similar to `codec.py`.
+
+**Assistant:** Added `jpeg2000_encode` and `jpeg2000_decode`, plus tests for odd-sized and constant images.
+
+**User:** You are missing the symbol encoding, right?
+
+**Assistant:** Correct. Updated the codec to RLE-encode each flattened wavelet subband and decode those symbols before inverse DWT.
+
+## Test setup and import errors
+
+**User:** Is `test_jpeg2000_codec.py` okay?
+
+**Assistant:** The tests cover odd dimensions and a constant-image round trip. Suggested checking that bands are lists to confirm RLE encoding. Also noticed the DWT import should be package-relative.
+
+**User:** How do I run it?
+
+**Assistant:** From `PRACTICE 1`, run:
+
+```bash
+python -m pytest tests/test_jpeg2000_codec.py -q
+```
+
+**User:** Pytest failed with `ModuleNotFoundError: No module named 'dwt'`.
+
+**Assistant:** Changed the codec import to `from .dwt import dwt`.
+
+**User:** How do I run all tests at once?
+
+**Assistant:** From `PRACTICE 1`, run `python -m pytest -q`.
+
+**User:** The full run failed collecting `test_dwt.py` and `test_resize.py` because their imports didn’t match the current service layout.
+
+**Assistant:** Updated those test imports to use the current DWT and resize module paths.
+

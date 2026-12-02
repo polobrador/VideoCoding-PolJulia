@@ -80,3 +80,14 @@ def encode_image(file: UploadFile = File(...), quality: int = Query(default=50, 
     psnr = calculate_psnr(image, decoded)
 
     return {"encoded_size (RLE-symbols)": symbol_count, "psnr": psnr}
+
+@app.post("/battle")
+def battle(file: UploadFile = File(...), target_size_symbols: int = Query(default=10000, ge=1)):
+
+    
+    psnr_jpeg = 0
+    psnr_jpeg2000 = 0
+    ssim_jpeg = 0
+    ssim_jpeg2000 = 0
+
+    return {"psnr": psnr_jpeg, "psnr_jpeg2000": psnr_jpeg2000, "ssim_jpeg": ssim_jpeg, "ssim_jpeg2000": ssim_jpeg2000}
