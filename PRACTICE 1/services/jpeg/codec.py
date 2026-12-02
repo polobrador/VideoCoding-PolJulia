@@ -35,6 +35,9 @@ def jpeg_decode(encoded, Cr, Cb, q_factor, image_shape):
     h = height + (-height % 8)
     w = width + (-width % 8)
 
+    expected_blocks = (h // 8) * (w // 8)
+    if len(encoded) != expected_blocks:
+        raise ValueError(f"Expected {expected_blocks} encoded blocks, got {len(encoded)}")
 
     blocks_per_row = w // 8
     q_matrix = dct.quantization_matrix(q_factor)

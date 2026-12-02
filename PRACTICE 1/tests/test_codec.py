@@ -62,7 +62,6 @@ def test_decoded_blocks_are_clipped():
     assert np.all(decoded[1, 1] == 255)
 
 
-@pytest.mark.xfail(reason="JPEG block count not validated")
 def test_decode_rejects_missing_blocks():
     image = np.full((16, 16, 3), 128, dtype=np.uint8)
     encoded, u, v = codec.jpeg_encode(image, 50)

@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from services import resize
+from services.image import resize
 
 
 @pytest.mark.parametrize("name, suffix", [("resize", ""), ("resize_sws", "_sws")])

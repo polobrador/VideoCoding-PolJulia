@@ -83,7 +83,6 @@ def test_higher_quality_reconstructs_better():
     assert mse(100) <= mse(10)
 
 
-@pytest.mark.xfail(reason="Optional JPEG level shifting not yet implemented")
 def test_level_shift():
     np.testing.assert_allclose(
         dct.encode(np.full((8, 8), 128, dtype=np.uint8), np.ones((8, 8))),
@@ -97,7 +96,6 @@ def test_invalid_quality(quality):
         dct.quantization_matrix(quality)
 
 
-@pytest.mark.xfail(reason="Zigzag shape not explicitly validated")
 def test_zigzag_rejects_non_8_by_8_input():
     with pytest.raises(ValueError):
         zigzag(np.zeros((4, 4)))

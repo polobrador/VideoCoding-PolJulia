@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from services.dwt import dwt
+from services.jpeg2000.dwt import dwt
 
 
 def test_encode_dimensions():
@@ -48,7 +48,6 @@ def test_higher_quality_reconstructs_better():
     assert mse(1) <= mse(50)
 
 
-@pytest.mark.xfail(reason="DWT quantization step not validated")
 def test_zero_quantization_is_rejected():
     with np.errstate(divide="ignore", invalid="ignore"):
         with pytest.raises(ValueError):

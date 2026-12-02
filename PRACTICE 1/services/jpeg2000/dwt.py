@@ -4,7 +4,18 @@ import numpy as np
 class dwt:
 
     @staticmethod
+    def _validate_q_factor(q_factor):
+        factor = np.asarray(q_factor)
+        if (
+            not np.issubdtype(factor.dtype, np.number)
+            or not np.all(np.isfinite(factor))
+            or np.any(factor <= 0)
+        ):
+            raise ValueError("Quantization factor must contain finite positive values")
+
+    @staticmethod
     def encode(block, q_factor):
+        dwt._validate_q_factor(q_factor)
 
         LL, (LH, HL, HH) = pywt.dwt2(block, "haar")
 
@@ -21,6 +32,7 @@ class dwt:
 
     @staticmethod
     def decode(encoded, q_factor):
+        dwt._validate_q_factor(q_factor)
 
         LL, LH, HL, HH = encoded
 
@@ -30,3 +42,5 @@ class dwt:
         HH = HH * (16 * q_factor)
 
         return pywt.idwt2((LL, (LH, HL, HH)), "haar")
+
+

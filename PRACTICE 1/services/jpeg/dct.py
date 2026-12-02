@@ -31,6 +31,8 @@ class dct:
     
     @staticmethod         
     def encode(block, quantization_matrix):
+        block = np.asarray(block) - 128
+
         # First: transform vertically (rows)
         temp = scipy.fftpack.dct(block, axis=0, norm='ortho')
 
@@ -45,7 +47,7 @@ class dct:
 
         temp = scipy.fftpack.idct(dequantized, axis =1, norm='ortho')
         idct_coeffs = scipy.fftpack.idct(temp, axis=0, norm='ortho')
-        return idct_coeffs
+        return idct_coeffs + 128
 
 ZIGZAG_ORDER = [
     0, 1, 8, 16, 9, 2, 3, 10,
@@ -58,7 +60,9 @@ ZIGZAG_ORDER = [
     53, 60, 61, 54, 47, 55, 62, 63
     ]
 
-def zigzag(matrix):    
+def zigzag(matrix):
+    if np.shape(matrix) != (8, 8):
+        raise ValueError("Zigzag input must have shape (8, 8)")
     return matrix.flatten()[ZIGZAG_ORDER].tolist()
 
 def inverse_zigzag(arr):

@@ -18,7 +18,6 @@ def test_known_difference(difference, expected):
     assert calculate_psnr(second, first) == pytest.approx(expected, abs=1e-6)
 
 
-@pytest.mark.xfail(reason="PSNR shapes not validated")
 def test_different_shapes_are_rejected():
     with pytest.raises(ValueError):
         calculate_psnr(np.zeros((8, 8)), np.zeros((1, 8)))
