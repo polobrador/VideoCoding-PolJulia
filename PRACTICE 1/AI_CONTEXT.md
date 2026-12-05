@@ -1061,3 +1061,781 @@ python -m pytest tests/test_jpeg2000_codec.py -q
 
 **Assistant:** Updated those test imports to use the current DWT and resize module paths.
 
+
+# docker compose (6th conversation)
+
+
+## Prompt 1
+**User:**
+Explain the task of this exercise. What do i need to do? I don't know anything about docker-compose
+
+**Assistant:**
+For **Exercise 5 (`docker-compose`)**, you need to connect the API container and the FFmpeg container from Exercises 1 and 2 so they run together and actually communicate when your API needs FFmpeg work done.
+
+### What You Need to Do
+* **Orchestrate with `docker-compose`:** Set up a `docker-compose` configuration (`docker compose up`) that starts both the API container and the FFmpeg container together on a shared network.
+* **Make them interact:** Have the API container trigger/communicate with the FFmpeg container so the FFmpeg container performs the processing tasks.
+* **Choose how they communicate:** Pick the interaction pattern you want—the slides recommend a **shared volume** (such as `/data`), and note that other approaches like a **tiny HTTP server inside the FFmpeg container** or a **queue** are also valid.
+* **Write your justification (NO AI):** Write **one paragraph** explaining why you chose that communication method. Per the rules on slide 6 and slide 12, this paragraph must be written by you **without AI**.
+
+### Deliverables & Grading Notes
+* **Deliverables:** `docker compose up` working with the containers interacting, plus your one-paragraph justification.
+* **Grading:** Exercise 5 is worth **1 point** total (0.5 for working functionality + 0.5 for prompts/verification), with specific emphasis on your own justification. Remember to also log your prompts and manual fixes in `PROMPTS.md` for the parts where you do use AI.
+
+---
+
+## Prompt 2
+**User:**
+what is the shared volume and how does it connect them? Why is this one recommended?
+
+**Assistant:**
+### What a Shared Volume Is
+
+In Docker, a **volume** is persistent storage managed by Docker outside an individual container's writable filesystem layer. A **shared volume** is a single volume mounted into multiple containers at the same time (for instance, at `/data` in both containers) so they can read and write the same files.
+
+### How It Connects the API and FFmpeg Containers
+
+1. **Mount the same volume in `compose.yaml` / `docker-compose.yml`:** Both the API service and the FFmpeg service attach the same named volume (or bind mount) at a shared path like `/data` on the `docker-compose` network.
+2. **API writes input files:** When a client calls an endpoint that needs heavy media processing, the FastAPI container saves the uploaded or intermediate image/media file into `/data`.
+3. **FFmpeg container runs and writes output:** The FFmpeg container reads the input file from `/data`, executes the `ffmpeg` command, and writes the resulting file back to `/data`.
+4. **API reads and returns the result:** Once FFmpeg finishes, the API container reads the output file from `/data` and returns the response (such as an image or computed metrics) to the client.
+
+Because a volume only shares **files** (not a live RPC/HTTP call or job state by itself), your setup still needs a way to coordinate *when* FFmpeg runs—for example, invoking a command/script in the FFmpeg service (such as `docker compose run` / `exec` or a small listener/watcher loop) and handling unique filenames or cleanup so concurrent requests don't collide.
+
+### Why It Is Recommended
+
+* **Simplicity:** Mounting `/data` in `docker-compose` takes only a few lines of configuration and avoids building and maintaining an extra HTTP API or message broker just to pass media files around.
+* **No base64 or network serialization overhead:** Images and video frames are binary data; writing files directly to a shared directory avoids encoding large payloads into JSON or over-complicated application protocols between containers.
+* **Fits FFmpeg's file-based workflow:** `ffmpeg` naturally operates on file paths on disk, making a shared directory like `/data` a straightforward bridge between your Python API and the FFmpeg container.
+
+---
+
+## Prompt 3
+**User:**
+how does it know the ffmpeg command?
+
+**Assistant:**
+A shared volume by itself only shares **files**—it does not pass commands, flags, or parameters like quality, resolution, or chroma subsampling. The FFmpeg container only knows what `ffmpeg` command to run because **your code or orchestration sends those arguments or job instructions to it**.
+
+How that works depends on the pattern you choose for Exercise 5:
+
+* **API builds the command and invokes the FFmpeg container:** Your FastAPI backend constructs the exact `ffmpeg` arguments (or a job spec) based on the request and runs it in the FFmpeg container—for example via `docker compose run` / `docker exec` (if the Docker CLI/socket is available) or by calling a lightweight script/service inside the FFmpeg container over the shared `docker-compose` network.
+* **A small listener/worker inside the FFmpeg container receives parameters:** Instead of a plain one-shot container that exits immediately, the FFmpeg container can run a small wrapper/server or queue/watcher loop. The API sends the job parameters (such as input filename, output filename, and operation/flags), and the wrapper builds and runs the `ffmpeg` command using those values.
+* **Fixed command or preset job:** If an endpoint always runs the same transformation (or a small set of fixed modes), the command template can live in the FFmpeg container's script/entrypoint and only take the input/output file names (or mode name) from `/data` or the request.
+
+In short, the shared volume holds the **input and output files**, while your **API call, request payload, or worker script** supplies the **command and options**.
+
+---
+
+## Prompt 4
+**User:**
+This is my API: 
+```dockerfile
+FROM python:3.12-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+    
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . .
+
+EXPOSE 8000
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+And this is my ffmeg container: 
+```dockerfile
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+CMD ["tail", "-f", "/dev/null"]
+```
+
+how sould i create the compose dockerfile?
+
+**Assistant:**
+Use a `compose.yaml` (or `docker-compose.yml`) file in your project root to define both services, attach a shared volume at `/data`, and place them on the same network. Because your FFmpeg container currently runs `tail -f /dev/null` to stay alive, the API container can invoke `ffmpeg` inside that running service using `docker compose exec` (provided the Docker CLI and Docker socket are available to the API container).
+
+### Example `compose.yaml`
+
+```yaml
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile # adjust path if your API Dockerfile is elsewhere
+    ports:
+      - "8000:8000"
+    volumes:
+      - shared_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock # allows running commands in the ffmpeg service
+    depends_on:
+      - ffmpeg
+
+  ffmpeg:
+    build:
+      context: .
+      dockerfile: Dockerfile.ffmpeg # adjust path to your FFmpeg Dockerfile
+    volumes:
+      - shared_data:/data
+    command: ["tail", "-f", "/dev/null"]
+
+volumes:
+  shared_data:
+```
+
+### How to Wire It Up and Verify
+
+1. **Create `compose.yaml` in your repo root:** Place both services (`api` and `ffmpeg`) and the `shared_data` volume at `/data` in the file.
+2. **Install the `docker` CLI in your API image if calling `docker compose exec` / `docker exec`:** `python:3.12-slim` does not include the `docker` binary by default. If your FastAPI code runs `subprocess.run(["docker", "exec", ...])`, install `docker.io` (or Docker CLI) in your API `Dockerfile` or have the FFmpeg container run a small background script/watcher/HTTP listener over the compose network so the API does not need `/var/run/docker.sock`.
+3. **Pass file paths and arguments from FastAPI:** Save uploaded or intermediate files under `/data` (ideally with unique IDs or filenames per request), tell the FFmpeg container which `/data/...` input and output paths plus FFmpeg flags to use, and read the resulting file from `/data` once complete.
+4. **Start and test the stack:** Run `docker compose up --build` and verify that both containers stay running (`docker compose ps`), `/data` appears inside both containers, and an endpoint using FFmpeg produces the expected output file in `/data`.
+
+---
+
+## Prompt 5
+**User:**
+explain this better
+
+**Assistant:**
+Your API container is running Python (`python:3.12-slim`), not Docker. Because of that, your FastAPI code **cannot** run a command like `docker exec <ffmpeg-container> ffmpeg ...` on its own unless two things are true:
+
+1. The **`docker` program (CLI)** is actually installed inside the API container.
+2. The API container has permission to talk to the **Docker daemon** (the background engine on your machine that manages containers), which is what `/var/run/docker.sock` gives it.
+
+There are **two main ways** to solve this problem—pick whichever feels cleaner to you:
+
+### Option A: Run `docker exec` from the API container
+* **How it works:** FastAPI writes an image to `/data/input.png`, runs `subprocess.run(["docker", "exec", "...", "ffmpeg", ...])` to tell the other container to run `ffmpeg`, and then reads `/data/output.jpg`.
+* **What you need:** Install the `docker` CLI inside your API image and mount `/var/run/docker.sock` into the API container.
+* **Downside:** Giving a container access to `/var/run/docker.sock` is a security/architecture smell because it effectively lets that container control Docker on the host machine—which is also why you'll want to think carefully about it in Exercise 9 (AI infrastructure review) and Exercise 10 (security/attacks).
+
+### Option B: Don't use `docker exec` at all (recommended alternative)
+Instead of having the API container *control* the FFmpeg container via Docker commands, let them talk over the **Compose network**:
+* **How it works:** The FFmpeg container runs a tiny background listener/server (for example, a small Python HTTP/socket server or a lightweight worker/watcher) waiting for jobs.
+* FastAPI saves the file in `/data`, sends a simple request over the internal Docker network to the `ffmpeg` service (e.g., `http://ffmpeg:9000/run` with the input/output filenames and flags), and the FFmpeg container runs `ffmpeg` locally inside itself and writes the result to `/data`.
+* **Why it's nicer:** Your API container stays pure Python, doesn't need the Docker CLI installed, and doesn't need access to `/var/run/docker.sock`.
+
+---
+
+## Prompt 6
+**User:**
+option b is safer
+
+**Assistant:**
+Yes—avoiding `docker.sock` keeps the API container isolated instead of giving it control over the host's Docker daemon, which also lines up nicely with the infrastructure review and security exercises later on.
+
+### How Option B Works in Practice
+
+1. **Shared volume (`/data`)**: Both `api` and `ffmpeg` mount the same volume at `/data` so they can exchange files on disk.
+2. **Compose network**: Because both services live in the same `compose.yaml` (`docker-compose`), they can reach each other by service name (for example, `http://ffmpeg:9000`) over the internal network.
+3. **Tiny listener in the FFmpeg container**: Instead of sitting idle with `tail -f /dev/null`, the FFmpeg container runs a small server or script (such as a minimal Python HTTP server or Flask/FastAPI script) that accepts a job request (like input filename, output filename, and FFmpeg arguments), runs `subprocess.run(["ffmpeg", ...])`, and returns a status/response.
+
+### Example `compose.yaml` (Option B)
+
+```yaml
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    volumes:
+      - shared_data:/data
+    depends_on:
+      - ffmpeg
+
+  ffmpeg:
+    build:
+      context: .
+      dockerfile: Dockerfile.ffmpeg
+    expose:
+      - "9000"
+    volumes:
+      - shared_data:/data
+    command: ["python3", "/app/worker.py"] # or your small listener script
+
+volumes:
+  shared_data:
+```
+
+### What You'll Need to Add for Option B
+
+* **A small listener/script in the FFmpeg container**: Install `python3` (and any tiny web framework if you use one, or Python's built-in `http.server`) in your FFmpeg Dockerfile, and write a short script that validates/runs `ffmpeg` on files inside `/data`.
+* **A request from FastAPI to `http://ffmpeg:<port>/...`**: Save the input file in `/data`, call the FFmpeg container's endpoint over the Compose network, wait for it to finish, and read the output file from `/data`.
+* **Your own one-paragraph justification**: Explain in your own words (without AI) why you chose this shared-volume + internal network/listener design.
+
+---
+
+## Prompt 7
+**User:**
+Could a a tiny HTTP server in the FFmpeg container be done without shared data?
+
+**Assistant:**
+Yes—a tiny HTTP server in the FFmpeg container can work without a shared volume by sending the file bytes directly inside the HTTP request and response.
+
+### How It Works Without a Shared Volume
+
+* **Upload in the request:** The API sends the image or media file directly in the HTTP request body (for example, as `multipart/form-data` or raw bytes), along with any parameters or options.
+* **Process in memory or temp storage:** The FFmpeg server receives the bytes, runs `ffmpeg` (using temporary files or pipes), and reads the resulting output.
+* **Return in the response:** The FFmpeg server sends the processed file bytes (or computed JSON metrics) back in the HTTP response body to the API container.
+
+### Trade-Offs vs. Using a Shared Volume
+
+* **Pros:** No shared `/data` volume to manage or clean up across containers, and file handling stays scoped to each individual request.
+* **Cons:** Larger files must be encoded, transmitted, and buffered over HTTP twice (API to FFmpeg, then FFmpeg back to API), which uses more memory and network/serialization overhead than reading and writing files on a shared volume.
+
+---
+
+## Prompt 8
+**User:**
+Now, could you help me create the compose file and the python script for the ffmpeg container?
+
+**Assistant:**
+Here is a complete setup for **Option B** (shared `/data` volume + a lightweight HTTP listener in the FFmpeg container over the Compose network), designed around your existing `Dockerfile` and FFmpeg `Dockerfile`.
+
+### 1. `compose.yaml`
+
+Place this at the root of your project:
+
+```yaml
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - FFMPEG_SERVICE_URL=http://ffmpeg:9000
+      - SHARED_DATA_DIR=/data
+    volumes:
+      - shared_data:/data
+    depends_on:
+      - ffmpeg
+
+  ffmpeg:
+    build:
+      context: .
+      dockerfile: Dockerfile.ffmpeg
+    expose:
+      - "9000"
+    environment:
+      - SHARED_DATA_DIR=/data
+    volumes:
+      - shared_data:/data
+    command: ["python3", "/app/ffmpeg_worker.py"]
+
+volumes:
+  shared_data:
+```
+
+### 2. FFmpeg Worker Script (`ffmpeg_worker.py`)
+
+This uses only Python's standard library (`http.server`, `json`, `os`, `subprocess`, `pathlib`) so you don't need extra packages in your FFmpeg container. It validates that input/output paths stay inside `/data` (to prevent path traversal), runs `ffmpeg` with explicit arguments (avoiding shell injection), and returns `stdout`/`stderr` and the exit code.
+
+```python
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import subprocess
+
+DATA_DIR = Path(os.environ.get("SHARED_DATA_DIR", "/data")).resolve()
+HOST = "0.0.0.0"
+PORT = int(os.environ.get("FFMPEG_WORKER_PORT", "9000"))
+
+
+def resolve_in_data_dir(rel_or_abs_path: str) -> Path:
+    """Resolve a path and ensure it stays strictly inside DATA_DIR."""
+    candidate = Path(rel_or_abs_path)
+    # Allow either a filename/relative path under DATA_DIR or a /data/... path
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (DATA_DIR / candidate).resolve()
+
+    if resolved == DATA_DIR or DATA_DIR not in resolved.parents:
+        raise ValueError(f"Path must stay inside {DATA_DIR}: {rel_or_abs_path}")
+    return resolved
+
+
+class FFmpegHandler(BaseHTTPRequestHandler):
+    def _send_json(self, status_code: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self._send_json(200, {"status": "ok"})
+            return
+        self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        if self.path != "/run":
+            self._send_json(404, {"error": "Not found"})
+            return
+
+        content_length = int(self.headers.get("Content-Length", "0"))
+        if content_length <= 0:
+            self._send_json(400, {"error": "Empty request body"})
+            return
+
+        try:
+            raw_body = self.rfile.read(content_length)
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+            return
+
+        input_path_str = data.get("input_path")
+        output_path_str = data.get("output_path")
+        args = data.get("args", [])
+
+        if not input_path_str or not output_path_str:
+            self._send_json(400, {"error": "Both 'input_path' and 'output_path' are required"})
+            return
+
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            self._send_json(400, {"error": "'args' must be a list of strings"})
+            return
+
+        try:
+            input_path = resolve_in_data_dir(input_path_str)
+            output_path = resolve_in_data_dir(output_path_str)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        if not input_path.is_file():
+            self._send_json(404, {"error": f"Input file not found: {input_path}"})
+            return
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Build ffmpeg command safely without shell=True
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(input_path),
+            *args,
+            str(output_path),
+        ]
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._send_json(504, {"error": "FFmpeg command timed out"})
+            return
+
+        self._send_json(
+            200 if proc.returncode == 0 else 500,
+            {
+                "returncode": proc.returncode,
+                "output_path": str(output_path),
+                "stdout": proc.stdout[-2000:],
+                "stderr": proc.stderr[-2000:],
+            },
+        )
+
+    def log_message(self, format: str, *args) -> None:
+        # Keep container logs clean; adjust if you want HTTP access logs
+        return
+
+
+def main() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer((HOST, PORT), FFmpegHandler)
+    print(f"FFmpeg worker listening on {HOST}:{PORT} with data dir {DATA_DIR}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+```
+
+### 3. Updates Needed in Your FFmpeg `Dockerfile`
+
+Because `ffmpeg_worker.py` uses `python3` and needs `/app/ffmpeg_worker.py`, make sure your FFmpeg `Dockerfile` installs `python3` and copies the script:
+
+```dockerfile
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY ffmpeg_worker.py /app/ffmpeg_worker.py
+
+CMD ["python3", "/app/ffmpeg_worker.py"]
+```
+
+### 4. How Your API Calls It
+
+From your FastAPI service (using `httpx` or `urllib.request`), save a unique file under `/data` (for example `/data/<job_id>_in.png`), POST to `http://ffmpeg:9000/run`, and read `/data/<job_id>_out.jpg`:
+
+```python
+import urllib.request
+import json
+
+payload = {
+    "input_path": "/data/job123_in.png",
+    "output_path": "/data/job123_out.jpg",
+    "args": ["-q:v", "5"],
+}
+
+req = urllib.request.Request(
+    "http://ffmpeg:9000/run",
+    data=json.dumps(payload).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=65) as resp:
+    result = json.loads(resp.read().decode("utf-8"))
+```
+
+---
+
+## Prompt 9
+**User:**
+this is my API script... how do i update it?
+```python
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from pathlib import Path
+
+from services.color import ColorTranslator
+from services.image.resize import resize
+from services.image.subsample import chroma_subsample
+from services.jpeg.codec import jpeg_decode, jpeg_encode
+from services.metrics import calculate_psnr
+
+
+app = FastAPI()
+
+class RGB(BaseModel):
+    r: int = Field(ge=0, le=255)
+    g: int = Field(ge=0, le=255)
+    b: int = Field(ge=0, le=255)
+
+@app.post("/color/rgb_to_yuv")
+def rgb_to_yuv(color: RGB):
+    yuv = ColorTranslator.rgb_to_yuv((color.r, color.g, color.b))
+    return {"y": yuv[0], "u": yuv[1], "v": yuv[2]}
+
+
+@app.post("/image/resize")
+def resize_image(image: UploadFile = File(...), ratio: float = Query(default=1.0, gt=0)):
+    output_dir = Path("output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = output_dir / image.filename     # Creates the full path where the uploaded image will be saved
+    
+    with open(input_path, "wb") as f:     # Opens the destination file in binary write mode ("wb")
+        f.write(image.file.read())      # Reads the uploaded image's binary content
+                                        # and writes it to the destination file.
+
+    resize(input_path, output_dir, ratio)   
+
+    resized_image_path = output_dir / f"resized_{ratio}.jpeg"       # Builds the expected path of the resized image.
+    
+    if not resized_image_path.exists():
+        raise HTTPException(status_code=500, detail="Resized image not found")
+
+    return StreamingResponse(
+        open(resized_image_path, "rb"),
+        media_type="image/jpeg",
+    )
+
+@app.post("/image/chroma")
+def chroma_subsampling(image: UploadFile = File(...), ratio: str = Query(default="4:4:4")):
+    output_dir = Path("output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = output_dir / image.filename
+    
+    with open(input_path, "wb") as f:
+        f.write(image.file.read())
+
+
+    resized_image_path = chroma_subsample(input_path, output_dir, ratio)
+    
+    if not resized_image_path.exists():
+        raise HTTPException(status_code=500, detail="Resized image not found")
+
+    return StreamingResponse(
+        open(resized_image_path, "rb"),
+        media_type="image/jpeg",
+    )
+
+
+@app.post("/jpeg/encode")
+def encode_image(file: UploadFile = File(...), quality: int = Query(default=50, ge=1, le=100)):
+    image = cv2.imdecode(np.frombuffer(file.file.read(), np.uint8), cv2.IMREAD_COLOR)
+    jpeg_encoded, u, v = jpeg_encode(image, quality)
+    symbol_count = sum(len(block) for block in jpeg_encoded)     #Changed in ex.10
+    decoded = jpeg_decode(jpeg_encoded, u, v, quality , image.shape)
+
+    psnr = calculate_psnr(image, decoded)
+
+    return {"encoded_size (RLE-symbols)": symbol_count, "psnr": psnr}
+
+@app.post("/battle")
+def battle(file: UploadFile = File(...), target_size_symbols: int = Query(default=10000, ge=1)):
+
+    
+    psnr_jpeg = 0
+    psnr_jpeg2000 = 0
+    ssim_jpeg = 0
+    ssim_jpeg2000 = 0
+
+    return {"psnr": psnr_jpeg, "psnr_jpeg2000": psnr_jpeg2000, "ssim_jpeg": ssim_jpeg, "ssim_jpeg2000": ssim_jpeg2000}
+```
+
+**Assistant:**
+To connect your FastAPI app to `ffmpeg_worker.py` over `/data`, add a small helper function that writes files to `/data` (using unique IDs so requests don't overwrite each other), calls `http://ffmpeg:9000/run`, and reads the output file back.
+
+Since `resize(...)` and `chroma_subsample(...)` in `services/` currently expect `output_dir` and may run locally or via FFmpeg depending on how you structured `services/`, the cleanest way for Exercise 5 is to add a helper (`run_ffmpeg_job`) and use it where FFmpeg does the heavy lifting—for example in `/image/resize` and/or `/image/chroma` (or wherever your S1 code called FFmpeg).
+
+### Updated FastAPI Script (`main.py`)
+
+```python
+import json
+import os
+from pathlib import Path
+import urllib.error
+import urllib.request
+import uuid
+
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from services.color import ColorTranslator
+from services.image.resize import resize
+from services.image.subsample import chroma_subsample
+from services.jpeg.codec import jpeg_decode, jpeg_encode
+from services.metrics import calculate_psnr
+
+app = FastAPI()
+
+FFMPEG_SERVICE_URL = os.environ.get("FFMPEG_SERVICE_URL", "http://ffmpeg:9000")
+SHARED_DATA_DIR = Path(os.environ.get("SHARED_DATA_DIR", "/data"))
+
+
+def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict:
+    """Ask the FFmpeg container to run ffmpeg on files inside SHARED_DATA_DIR."""
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "args": args,
+    }
+    req = urllib.request.Request(
+        f"{FFMPEG_SERVICE_URL}/run",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=65) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise HTTPException(status_code=502, detail=f"FFmpeg worker error: {detail}")
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=503, detail=f"Cannot reach FFmpeg container: {exc.reason}")
+
+    if result.get("returncode") != 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"FFmpeg failed: {result.get('stderr', 'unknown error')}",
+        )
+    return result
+
+
+class RGB(BaseModel):
+    r: int = Field(ge=0, le=255)
+    g: int = Field(ge=0, le=255)
+    b: int = Field(ge=0, le=255)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/color/rgb_to_yuv")
+def rgb_to_yuv(color: RGB):
+    yuv = ColorTranslator.rgb_to_yuv((color.r, color.g, color.b))
+    return {"y": yuv[0], "u": yuv[1], "v": yuv[2]}
+
+
+@app.post("/image/resize")
+def resize_image(image: UploadFile = File(...), ratio: float = Query(default=1.0, gt=0)):
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_id = uuid.uuid4().hex
+    ext = Path(image.filename or "input.png").suffix or ".png"
+
+    input_path = SHARED_DATA_DIR / f"{job_id}_in{ext}"
+    output_path = SHARED_DATA_DIR / f"{job_id}_resized.jpg"
+
+    with open(input_path, "wb") as f:
+        f.write(image.file.read())
+
+    # Example using the FFmpeg container directly via scale filter:
+    # For ratio r, output width/height is iw*r / ih*r
+    run_ffmpeg_job(
+        input_path=input_path,
+        output_path=output_path,
+        args=["-vf", f"scale=iw*{ratio}:ih*{ratio}", "-q:v", "2"],
+    )
+
+    if not output_path.exists():
+        raise HTTPException(status_code=500, detail="Resized image not found")
+
+    return StreamingResponse(
+        open(output_path, "rb"),
+        media_type="image/jpeg",
+    )
+
+
+@app.post("/image/chroma")
+def chroma_subsampling(image: UploadFile = File(...), ratio: str = Query(default="4:4:4")):
+    output_dir = Path("output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = output_dir / image.filename
+    with open(input_path, "wb") as f:
+        f.write(image.file.read())
+
+    resized_image_path = chroma_subsample(input_path, output_dir, ratio)
+
+    if not resized_image_path.exists():
+        raise HTTPException(status_code=500, detail="Resized image not found")
+
+    return StreamingResponse(
+        open(resized_image_path, "rb"),
+        media_type="image/jpeg",
+    )
+
+
+@app.post("/jpeg/encode")
+def encode_image(file: UploadFile = File(...), quality: int = Query(default=50, ge=1, le=100)):
+    image = cv2.imdecode(np.frombuffer(file.file.read(), np.uint8), cv2.IMREAD_COLOR)
+    jpeg_encoded, u, v = jpeg_encode(image, quality)
+    symbol_count = sum(len(block) for block in jpeg_encoded)  # Changed in ex.10
+    decoded = jpeg_decode(jpeg_encoded, u, v, quality, image.shape)
+
+    psnr = calculate_psnr(image, decoded)
+
+    return {"encoded_size (RLE-symbols)": symbol_count, "psnr": psnr}
+
+
+@app.post("/battle")
+def battle(file: UploadFile = File(...), target_size_symbols: int = Query(default=10000, ge=1)):
+    psnr_jpeg = 0
+    psnr_jpeg2000 = 0
+    ssim_jpeg = 0
+    ssim_jpeg2000 = 0
+
+    return {
+        "psnr": psnr_jpeg,
+        "psnr_jpeg2000": psnr_jpeg2000,
+        "ssim_jpeg": ssim_jpeg,
+        "ssim_jpeg2000": ssim_jpeg2000,
+    }
+```
+
+### Key Changes Made
+
+* **Shared `/data` paths + unique IDs:** Instead of writing to a local `output/` folder with `image.filename` (which isn't visible to the FFmpeg container and can collide across concurrent requests), `/image/resize` writes to `/data/<uuid>_in<ext>` and reads `/data/<uuid>_resized.jpg`.
+* **`run_ffmpeg_job(...)` helper:** Sends a JSON `POST` to `http://ffmpeg:9000/run` (configurable via `FFMPEG_SERVICE_URL`) and turns connection/FFmpeg errors into clean HTTP responses.
+* **Keep your existing `services/` functions:** If your `resize` or `chroma_subsample` functions in `services/` are meant to stay as-is (or if you want `/image/chroma` to call `run_ffmpeg_job` too, e.g., using `-pix_fmt yuv444p` / `yuv422p` / `yuv420p`), you can adapt that line to match how you want your API and FFmpeg container to split work.
+
+---
+
+## Prompt 10
+**User:**
+can you explain the code? Also explain 2. FFmpeg Worker Script (ffmpeg_worker.py)
+
+**Assistant:**
+### Part 1: Explaining the Updated FastAPI Code (`main.py`)
+
+Here is how the new pieces added to `main.py` work together:
+
+* **Environment variables (`FFMPEG_SERVICE_URL` and `SHARED_DATA_DIR`)**
+  * `FFMPEG_SERVICE_URL` defaults to `http://ffmpeg:9000`, which works inside Docker Compose because `ffmpeg` is the service name on the shared Compose network and `9000` is the port `ffmpeg_worker.py` listens on.
+  * `SHARED_DATA_DIR` defaults to `/data`, matching the volume mounted in both the `api` and `ffmpeg` containers.
+  * Using `os.environ.get(...)` makes it easy to override values later in Docker Compose or tests without changing code.
+
+* **`run_ffmpeg_job(input_path, output_path, args)` helper**
+  * Builds a JSON payload containing `input_path`, `output_path`, and `args` (the extra `ffmpeg` flags, such as `["-vf", "scale=...", "-q:v", "2"]`).
+  * Sends an HTTP `POST` request to `http://ffmpeg:9000/run` using Python's built-in `urllib.request`.
+  * Handles failures cleanly by converting them into FastAPI `HTTPException` responses:
+    * `502` if the FFmpeg HTTP server returns an HTTP error.
+    * `503` if the API container cannot connect to the FFmpeg container at all (e.g., network/service down).
+    * `500` if `ffmpeg` runs but exits with a non-zero status code (`returncode != 0`).
+
+* **Unique job IDs and `/data` in `/image/resize`**
+  * Generates `job_id = uuid.uuid4().hex` so two users resizing images at the same time don't overwrite each other's files.
+  * Preserves the uploaded file's extension (`ext`) for the input file (`/data/<job_id>_in<ext>`) and sets a fixed output path (`/data/<job_id>_resized.jpg`) inside the shared volume.
+  * Calls `run_ffmpeg_job(...)` using FFmpeg's `scale=iw*ratio:ih*ratio` filter before opening `/data/<job_id>_resized.jpg` and streaming it back with `StreamingResponse`.
+
+* **Endpoints left mostly as they were (`/color/rgb_to_yuv`, `/image/chroma`, `/jpeg/encode`, `/battle`)**
+  * Kept your existing service calls intact so you only migrate what you want for Exercise 5; `/image/chroma` still uses your local `output/` directory and `chroma_subsample(...)` unless you decide to route it through `ffmpeg_worker.py` as well.
+
+### Part 2: Explaining the FFmpeg Worker Script (`ffmpeg_worker.py`)
+
+`ffmpeg_worker.py` is a lightweight HTTP server running inside the FFmpeg container that accepts job requests and executes the `ffmpeg` CLI safely.
+
+* **Configuration & `resolve_in_data_dir(...)` path guard**
+  * Reads `SHARED_DATA_DIR` (default `/data`) and `FFMPEG_WORKER_PORT` (default `9000`), and resolves `DATA_DIR` to an absolute canonical path with `.resolve()`.
+  * `resolve_in_data_dir(...)` turns relative names (like `job1_in.png`) or `/data/...` paths into a resolved `Path`, then checks `DATA_DIR in resolved.parents`.
+  * If someone passes a path outside `/data` (such as `/etc/passwd` or `../../something`), it raises `ValueError` so the server rejects it with a `400` error instead of touching arbitrary files on the container.
+
+* **`FFmpegHandler` HTTP endpoints**
+  * **`GET /health`**: Returns `{"status": "ok"}` with HTTP `200`, useful for health checks or verifying the worker is up.
+  * **`POST /run`**:
+    1. Reads and parses the JSON request body; returns `400` if empty or invalid JSON.
+    2. Validates that `input_path` and `output_path` are present, and that `args` is a list of strings (preventing malformed argument types).
+    3. Validates both paths with `resolve_in_data_dir(...)` (`400` on invalid path) and checks that `input_path` actually exists as a file (`404` if missing).
+    4. Creates parent folders for `output_path` if needed (`mkdir(parents=True, exist_ok=True)`).
+    5. Builds the command as a list of strings: `["ffmpeg", "-y", "-i", str(input_path), *args, str(output_path)]` (`-y` overwrites existing output files non-interactively).
+
+* **Running `ffmpeg` safely with `subprocess.run`**
+  * Passes `cmd` as a list rather than a shell string (`shell=False` by default), which avoids shell injection issues.
+  * Captures `stdout` and `stderr`, sets a `60`-second `timeout` (returning `504` if it hangs), and returns HTTP `200` on success (`returncode == 0`) or `500` on failure, along with the last 2,000 characters of `stdout` and `stderr` to help debug issues.
+
+* **`ThreadingHTTPServer` & `main()`**
+  * Creates `DATA_DIR` on startup and runs `ThreadingHTTPServer` on `0.0.0.0:9000` so it listens on all container network interfaces and can handle multiple requests concurrently.
+  * `log_message` is overridden to stay quiet so routine requests don't clutter container output, while the startup print uses `flush=True` so it appears immediately in `docker compose logs`.
+
+---
+
+## Manual Fixes & Notes
+*(Fill in any manual edits or adjustments you made by hand to the AI-generated code here.)*

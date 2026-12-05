@@ -1,3 +1,6 @@
+import json
+import os
+import urllib.request
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
@@ -13,6 +16,38 @@ from services.metrics import calculate_psnr
 
 
 app = FastAPI()
+FFMPEG_SERVICE_URL = os.environ.get("FFMPEG_SERVICE_URL", "http://ffmpeg:9000")
+SHARED_DATA_DIR = Path(os.environ.get("SHARED_DATA_DIR", "/data"))
+
+def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict:
+    """Ask the FFmpeg container to run ffmpeg on files inside SHARED_DATA_DIR."""
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "args": args,
+    }
+    req = urllib.request.Request(
+        f"{FFMPEG_SERVICE_URL}/run",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=65) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise HTTPException(status_code=502, detail=f"FFmpeg worker error: {detail}")
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=503, detail=f"Cannot reach FFmpeg container: {exc.reason}")
+
+    if result.get("returncode") != 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"FFmpeg failed: {result.get('stderr', 'unknown error')}",
+        )
+    return result
 
 class RGB(BaseModel):
     r: int = Field(ge=0, le=255)
