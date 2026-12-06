@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 import urllib.request
 import cv2
 import numpy as np
@@ -12,7 +13,7 @@ from services.color import ColorTranslator
 from services.image.resize import resize
 from services.image.subsample import chroma_subsample
 from services.jpeg.codec import jpeg_decode, jpeg_encode
-from services.metrics import calculate_psnr
+from services.metrics import calculate_psnr, calculate_ssim
 
 
 app = FastAPI()
@@ -116,13 +117,140 @@ def encode_image(file: UploadFile = File(...), quality: int = Query(default=50, 
 
     return {"encoded_size (RLE-symbols)": symbol_count, "psnr": psnr}
 
+def _decode_encoded_image(encoded_path: Path, original_img: np.ndarray) -> np.ndarray | None:
+    """Decode encoded image via OpenCV first, falling back to FFmpeg raw BGR if needed."""
+    decoded = cv2.imread(str(encoded_path), cv2.IMREAD_COLOR)
+    if decoded is not None:
+        return decoded
+
+    # Fallback: decode via FFmpeg container into raw bgr24 bytes
+    raw_path = encoded_path.with_suffix(".bgr")
+    h, w, c = original_img.shape
+    try:
+        run_ffmpeg_job(
+            encoded_path,
+            raw_path,
+            ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24"],
+        )
+        if not raw_path.exists():
+            return None
+        raw_bytes = raw_path.read_bytes()
+        expected_bytes = h * w * c
+        if len(raw_bytes) != expected_bytes:
+            print(f"[battle] raw decode size mismatch: got {len(raw_bytes)}, expected {expected_bytes}")
+            return None
+        return np.frombuffer(raw_bytes, dtype=np.uint8).reshape((h, w, c))
+    except Exception as exc:
+        print(f"[battle] ffmpeg fallback decode failed for {encoded_path.name}: {exc}")
+        return None
+    finally:
+        if raw_path.exists():
+            raw_path.unlink(missing_ok=True)
+
+def _evaluate_codec_sweep(
+    input_path: Path,
+    original_img: np.ndarray,
+    codec: str,
+    ext: str,
+    option_flag: str,
+    candidates: list[str],
+    target_size: int,
+    job_id: str,
+) -> dict:
+    best: dict | None = None
+    observed_sizes: list[dict] = []
+
+    for idx, val in enumerate(candidates):
+        candidate_path = SHARED_DATA_DIR / f"{job_id}_{codec}_{idx}{ext}"
+        try:
+            args = ["-frames:v", "1", "-c:v", codec, option_flag, val]
+            run_ffmpeg_job(input_path, candidate_path, args)
+
+            if not candidate_path.exists():
+                print(f"[battle] {codec} {option_flag}={val}: output file missing")
+                continue
+
+            size_bytes = candidate_path.stat().st_size
+            observed_sizes.append({"setting": val, "size_bytes": size_bytes})
+            print(f"[battle] {codec} {option_flag}={val} -> {size_bytes} bytes (target={target_size})")
+
+            if size_bytes > target_size:
+                continue
+
+            decoded = _decode_encoded_image(candidate_path, original_img)
+            if decoded is None:
+                print(f"[battle] {codec} {option_flag}={val}: failed to decode {candidate_path.name}")
+                continue
+
+            if decoded.shape != original_img.shape:
+                decoded = cv2.resize(
+                    decoded,
+                    (original_img.shape[1], original_img.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+
+            psnr = float(calculate_psnr(original_img, decoded))
+            ssim = float(calculate_ssim(original_img, decoded))
+
+            if best is None or psnr > best["psnr"]:
+                best = {
+                    "within_target": True,
+                    "setting": val,
+                    "size_bytes": size_bytes,
+                    "psnr": psnr,
+                    "ssim": ssim,
+                }
+        finally:
+            if candidate_path.exists():
+                candidate_path.unlink(missing_ok=True)
+
+    if best is None:
+        smallest = min((item["size_bytes"] for item in observed_sizes), default=None)
+        return {
+            "within_target": False,
+            "setting": None,
+            "size_bytes": None,
+            "psnr": None,
+            "ssim": None,
+            "smallest_observed_bytes": smallest,
+            "observed": observed_sizes,
+            "message": f"No {codec} setting produced a file <= {target_size} bytes.",
+        }
+
+    best["smallest_observed_bytes"] = min((item["size_bytes"] for item in observed_sizes), default=None)
+    return best
+
+
 @app.post("/battle")
-def battle(file: UploadFile = File(...), target_size_symbols: int = Query(default=10000, ge=1)):
-
+def battle(file: UploadFile = File(...), target_size: int = Query(default=10000, ge=5000)):
+    upload_bytes = file.file.read()
+    original_img = cv2.imdecode(np.frombuffer(upload_bytes, np.uint8), cv2.IMREAD_COLOR)
     
-    psnr_jpeg = 0
-    psnr_jpeg2000 = 0
-    ssim_jpeg = 0
-    ssim_jpeg2000 = 0
+    job_id = uuid.uuid4().hex
+    suffix = Path(file.filename or "upload").suffix or ".img"
+    input_path = SHARED_DATA_DIR / f"{job_id}{suffix}"
 
-    return {"psnr": psnr_jpeg, "psnr_jpeg2000": psnr_jpeg2000, "ssim_jpeg": ssim_jpeg, "ssim_jpeg2000": ssim_jpeg2000}
+    # Sweep from higher quality (lower q) to lower quality (higher q)
+    mjpeg_candidates = [str(q) for q in range(2, 32, 2)]
+
+    # Verify `ffmpeg -h encoder=jpeg2000` in your container; adjust flag/range if needed
+    jp2_candidates = [str(q) for q in range(10, 50, 5)]
+
+    try:
+        input_path.write_bytes(upload_bytes)
+
+        mjpeg_result = _evaluate_codec_sweep(input_path=input_path, original_img=original_img, codec="mjpeg", ext=".jpeg", option_flag="-q:v", candidates=mjpeg_candidates, target_size=target_size, job_id=job_id)
+
+        jp2_result = _evaluate_codec_sweep(input_path=input_path, original_img=original_img, codec="jpeg2000", ext=".jp2", option_flag="-q:v", candidates=jp2_candidates, target_size=target_size, job_id=job_id)
+    
+    finally:
+        if input_path.exists():
+            input_path.unlink(missing_ok=True)
+
+    return {
+        "target_size": target_size,
+        "psnr_jpeg": mjpeg_result["psnr"] if mjpeg_result["psnr"] is not None else 0,
+        "psnr_jpeg2000": jp2_result["psnr"] if jp2_result["psnr"] is not None else 0,
+        "ssim_jpeg": mjpeg_result["ssim"] if mjpeg_result["ssim"] is not None else 0,
+        "ssim_jpeg2000": jp2_result["ssim"] if jp2_result["ssim"] is not None else 0,
+    }
