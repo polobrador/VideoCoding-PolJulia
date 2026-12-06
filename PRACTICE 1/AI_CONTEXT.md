@@ -2684,3 +2684,16 @@ change it so those modules are inside of the api container
 ## Assistant
 
 Moved the `ColorTranslator`, image resize, and chroma subsampling module nodes inside the API container boundary in `architecture.md`. They are imported Python modules executed by the API process, not separate Docker containers.
+
+
+# API Attack-Surface Review (12th conversation)
+
+---
+
+## Prompt 1
+
+for the next exercise (document it in the ai context). i need you to act as an attacker for my API, i need you to find ways to break my API, huge files, corrupt data etc. try some of these attacks. document what atacks you think would work in a AI_ATTACKS.md
+
+## Assistant
+
+Created `AI_ATTACKS.md` with a defensive review of upload filename handling, shared output paths, malformed-image handling, upload-size limits, and the FFmpeg worker. A safe 9-byte corrupt JPEG check in a disposable API container returned HTTP 500. No huge uploads, traversal writes, concurrent requests, or external network tests were run; those risks are documented from code inspection with safe mitigations.
