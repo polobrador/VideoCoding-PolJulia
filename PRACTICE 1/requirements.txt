@@ -7,3 +7,6 @@ opencv-python-headless
 PyWavelets
 scipy
 scikit-image
+pytest
+pytest-cov
+httpx2
