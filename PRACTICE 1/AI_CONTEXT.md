@@ -2661,3 +2661,26 @@ collected 84 items
 TOTAL coverage: 73.78%
 Required test coverage of 70% reached.
 ```
+
+
+# Mermaid Architecture Diagram (10th conversation)
+
+---
+
+## Prompt 1
+
+now for the next exercise, remember to update the ai context file. you need to create a Mermaid architecture diagram from this code
+
+## Assistant
+
+Created `architecture.md` with a Mermaid flowchart showing the Docker Compose API and FFmpeg worker containers, HTTP communication, the shared `/data` volume, the API routes, and their service dependencies.
+
+The diagram follows the current implementation: `/battle` communicates with the FFmpeg worker and shares files through the named volume, while the resize and chroma helpers invoke a local FFmpeg subprocess. The runtime notes flag that the API image does not install FFmpeg, although those two helpers require it, and that the DWT module is not used by the current API routes.
+
+## Prompt 2
+
+change it so those modules are inside of the api container
+
+## Assistant
+
+Moved the `ColorTranslator`, image resize, and chroma subsampling module nodes inside the API container boundary in `architecture.md`. They are imported Python modules executed by the API process, not separate Docker containers.
