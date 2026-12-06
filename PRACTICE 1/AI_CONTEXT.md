@@ -1839,3 +1839,785 @@ Here is how the new pieces added to `main.py` work together:
 
 ## Manual Fixes & Notes
 *(Fill in any manual edits or adjustments you made by hand to the AI-generated code here.)*
+
+# FFmpeg Image Compression (7th conversation)
+
+## Quality settings and target file size
+
+`-q:v` sets a codec-specific quality/quantization value; it does not specify
+the output size, and the same value does not mean the same quality for JPEG
+and JPEG 2000. The output size also depends on the image content and
+dimensions.
+
+FFmpeg does not provide a general option that re-encodes a still image to
+meet an exact byte-size target. `-b:v` specifies a bitrate rather than an
+exact image size. `-fs` is a file-size limit that can stop writing early and
+leave an incomplete image, so it should not be used to achieve a valid target
+size.
+
+To find a good quality setting for a target size:
+
+1. Encode at several supported settings for each codec independently.
+2. Measure each output file in bytes.
+3. Keep outputs no larger than the target.
+4. Compare the remaining outputs against the original using a quality metric
+   such as PSNR or SSIM, and select the best-scoring one.
+
+Check the available options for the actual FFmpeg build with
+`ffmpeg -h encoder=mjpeg` and `ffmpeg -h encoder=jpeg2000`. Do not assume the
+same quality range, option behavior, or valid values for both encoders.
+
+## Running FFmpeg in the worker container
+
+The API's `run_ffmpeg_job(input_path, output_path, args)` helper sends work to
+the FFmpeg worker over HTTP. The API and worker share the `/data` volume, so
+the uploaded image must first be saved there as a file. Pass FFmpeg options
+in `args`; the worker adds the `ffmpeg -y -i input` prefix and output path.
+
+For example, in the API handler:
+
+```python
+import uuid
+
+upload_bytes = file.file.read()
+job_id = uuid.uuid4().hex
+suffix = Path(file.filename or "upload").suffix or ".img"
+
+input_path = SHARED_DATA_DIR / f"{job_id}{suffix}"
+jpeg_path = SHARED_DATA_DIR / f"{job_id}.jpeg"
+jp2_path = SHARED_DATA_DIR / f"{job_id}.jp2"
+input_path.write_bytes(upload_bytes)
+
+run_ffmpeg_job(
+    input_path,
+    jpeg_path,
+    ["-frames:v", "1", "-c:v", "mjpeg", "-q:v", "5"],
+)
+run_ffmpeg_job(
+    input_path,
+    jp2_path,
+    ["-frames:v", "1", "-c:v", "jpeg2000", "-q:v", "5"],
+)
+```
+
+`upload_bytes` holds the upload contents; `job_id` gives each request unique
+filenames; and `suffix` preserves the uploaded filename extension when
+available. FFmpeg needs the input file path, not a decoded NumPy image array.
+
+
+
+# Image Codec Battle Implementation: `mjpeg` vs `jpeg2000` (8th conversation)
+
+---
+
+## Prompt 1
+
+Help me finish the battle function to get the best quality for a target size.
+
+Treat each codec independently. Define “best” as **the highest PSNR among encodes whose file size is at most `target_size` bytes**. Your `main.py` already has the pieces: `run_ffmpeg_job()` to encode and `calculate_psnr()` to score the result.
+
+For each codec:
+
+1. Try a range of that encoder’s supported quality settings.
+2. Measure each output with `output_path.stat().st_size`.
+3. Skip outputs larger than `target_size`.
+4. Decode the others and calculate PSNR against the original.
+5. Keep the one with the highest PSNR.
+
+The important caveat: **don’t assume `-q:v` has the same range or behavior for `mjpeg` and `jpeg2000`.** Check `ffmpeg -h encoder=mjpeg` and `ffmpeg -h encoder=jpeg2000` in your FFmpeg container. If changing `-q:v` doesn’t change the JPEG 2000 output size, use the quality/rate option that encoder actually supports.
+
+A simple sweep is safer than binary search initially: quality settings and resulting sizes may not behave identically across encoders. If no setting produces a file under the limit, report that rather than using `-fs`, which can truncate the image.
+
+```python
+import json
+import os
+import uuid
+import urllib.request
+import cv2
+import numpy as np
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from pathlib import Path
+
+from services.color import ColorTranslator
+from services.image.resize import resize
+from services.image.subsample import chroma_subsample
+from services.jpeg.codec import jpeg_decode, jpeg_encode
+from services.metrics import calculate_psnr
+
+
+app = FastAPI()
+FFMPEG_SERVICE_URL = os.environ.get("FFMPEG_SERVICE_URL", "http://ffmpeg:9000")
+SHARED_DATA_DIR = Path(os.environ.get("SHARED_DATA_DIR", "/data"))
+
+def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict:
+    """Ask the FFmpeg container to run ffmpeg on files inside SHARED_DATA_DIR."""
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "args": args,
+    }
+    req = urllib.request.Request(
+        f"{FFMPEG_SERVICE_URL}/run",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=65) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise HTTPException(status_code=502, detail=f"FFmpeg worker error: {detail}")
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=503, detail=f"Cannot reach FFmpeg container: {exc.reason}")
+
+    if result.get("returncode") != 0:
+        raise HTTPException(
+            status_code=500,
+            detail=f"FFmpeg failed: {result.get('stderr', 'unknown error')}",
+        )
+    return result
+
+class RGB(BaseModel):
+    r: int = Field(ge=0, le=255)
+    g: int = Field(ge=0, le=255)
+    b: int = Field(ge=0, le=255)
+
+@app.post("/color/rgb_to_yuv")
+def rgb_to_yuv(color: RGB):
+    yuv = ColorTranslator.rgb_to_yuv((color.r, color.g, color.b))
+    return {"y": yuv[0], "u": yuv[1], "v": yuv[2]}
+
+
+@app.post("/image/resize")
+def resize_image(image: UploadFile = File(...), ratio: float = Query(default=1.0, gt=0)):
+    output_dir = Path("output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = output_dir / image.filename     # Creates the full path where the uploaded image will be saved
+    
+    with open(input_path, "wb") as f:     # Opens the destination file in binary write mode ("wb")
+        f.write(image.file.read())      # Reads the uploaded image's binary content
+                                        # and writes it to the destination file.
+
+    resize(input_path, output_dir, ratio)   
+
+    resized_image_path = output_dir / f"resized_{ratio}.jpeg"       # Builds the expected path of the resized image.
+    
+    if not resized_image_path.exists():
+        raise HTTPException(status_code=500, detail="Resized image not found")
+
+    return StreamingResponse(
+        open(resized_image_path, "rb"),
+        media_type="image/jpeg",
+    )
+
+@app.post("/image/chroma")
+def chroma_subsampling(image: UploadFile = File(...), ratio: str = Query(default="4:4:4")):
+    output_dir = Path("output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    input_path = output_dir / image.filename
+    
+    with open(input_path, "wb") as f:
+        f.write(image.file.read())
+
+
+    resized_image_path = chroma_subsample(input_path, output_dir, ratio)
+    
+    if not resized_image_path.exists():
+        raise HTTPException(status_code=500, detail="Resized image not found")
+
+    return StreamingResponse(
+        open(resized_image_path, "rb"),
+        media_type="image/jpeg",
+    )
+
+
+@app.post("/jpeg/encode")
+def encode_image(file: UploadFile = File(...), quality: int = Query(default=50, ge=1, le=100)):
+    image = cv2.imdecode(np.frombuffer(file.file.read(), np.uint8), cv2.IMREAD_COLOR)
+    jpeg_encoded, u, v = jpeg_encode(image, quality)
+    symbol_count = sum(len(block) for block in jpeg_encoded)     #Changed in ex.10
+    decoded = jpeg_decode(jpeg_encoded, u, v, quality , image.shape)
+
+    psnr = calculate_psnr(image, decoded)
+
+    return {"encoded_size (RLE-symbols)": symbol_count, "psnr": psnr}
+
+@app.post("/battle")
+def battle(file: UploadFile = File(...), target_size: int = Query(default=10000, ge=1)):
+
+    upload_bytes = file.file.read()
+    job_id = uuid.uuid4().hex
+    suffix = Path(file.filename or "upload").suffix or ".img"
+
+    input_path = SHARED_DATA_DIR / f"{job_id}{suffix}"
+    jpeg_path = SHARED_DATA_DIR / f"{job_id}.jpeg"
+    jp2_path = SHARED_DATA_DIR / f"{job_id}.jp2"
+
+    input_path.write_bytes(upload_bytes)
+
+    run_ffmpeg_job(input_path, jpeg_path, ["-frames:v", "1", "-c:v", "mjpeg", "-q:v", "5"])
+    run_ffmpeg_job(input_path, jp2_path, ["-frames:v", "1", "-c:v", "jpeg2000", "-q:v", "5"])
+
+    
+    psnr_jpeg = 0
+    psnr_jpeg2000 = 0
+    ssim_jpeg = 0
+    ssim_jpeg2000 = 0
+
+    return {"psnr": psnr_jpeg, "psnr_jpeg2000": psnr_jpeg2000, "ssim_jpeg": ssim_jpeg, "ssim_jpeg2000": ssim_jpeg2000}
+```
+
+### Answer 1
+
+Here is a complete implementation for the `/battle` endpoint in `main.py` that sweeps quality settings independently for `mjpeg` and `jpeg2000`, enforces `file_size <= target_size`, scores valid candidates with `calculate_psnr()`, and reports when no setting fits under `target_size`.
+
+#### Checking Your Container's Encoder Options First
+
+Before locking in your sweep ranges, verify both encoders inside your FFmpeg container/worker:
+* **`mjpeg`**: Typically honors `-q:v` (lower values = higher quality, commonly `1`–`31`).
+* **`jpeg2000`**: Depending on your FFmpeg build and version, `-q:v` (lower = higher quality) may work or have limited effect compared to options like `-compression_level` or bitrate/rate controls. Run `ffmpeg -h encoder=mjpeg` and `ffmpeg -h encoder=jpeg2000` in your container to confirm which flag and range actively vary output size.
+
+#### Updated `battle` Endpoint (`main.py`)
+
+```python
+def _evaluate_codec_sweep(
+    input_path: Path,
+    original_img: np.ndarray,
+    codec: str,
+    ext: str,
+    option_flag: str,
+    candidates: list[str],
+    target_size: int,
+    job_id: str,
+) -> dict:
+    best: dict | None = None
+
+    for idx, val in enumerate(candidates):
+        candidate_path = SHARED_DATA_DIR / f"{job_id}_{codec}_{idx}{ext}"
+        try:
+            args = ["-frames:v", "1", "-c:v", codec, option_flag, val]
+            run_ffmpeg_job(input_path, candidate_path, args)
+
+            if not candidate_path.exists():
+                continue
+
+            size_bytes = candidate_path.stat().st_size
+            if size_bytes > target_size:
+                continue
+
+            decoded = cv2.imread(str(candidate_path), cv2.IMREAD_COLOR)
+            if decoded is None:
+                continue
+
+            if decoded.shape != original_img.shape:
+                decoded = cv2.resize(
+                    decoded,
+                    (original_img.shape[1], original_img.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+
+            psnr = float(calculate_psnr(original_img, decoded))
+
+            if best is None or psnr > best["psnr"]:
+                best = {
+                    "within_target": True,
+                    "setting": val,
+                    "size_bytes": size_bytes,
+                    "psnr": psnr,
+                }
+        finally:
+            if candidate_path.exists():
+                candidate_path.unlink(missing_ok=True)
+
+    if best is None:
+        return {
+            "within_target": False,
+            "setting": None,
+            "size_bytes": None,
+            "psnr": None,
+            "message": f"No {codec} setting produced a file <= {target_size} bytes.",
+        }
+
+    return best
+
+
+@app.post("/battle")
+def battle(file: UploadFile = File(...), target_size: int = Query(default=10000, ge=1)):
+    upload_bytes = file.file.read()
+    original_img = cv2.imdecode(np.frombuffer(upload_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if original_img is None:
+        raise HTTPException(status_code=400, detail="Could not decode uploaded image.")
+
+    job_id = uuid.uuid4().hex
+    suffix = Path(file.filename or "upload").suffix or ".img"
+    input_path = SHARED_DATA_DIR / f"{job_id}{suffix}"
+
+    # Sweep from higher quality (lower q) to lower quality (higher q)
+    mjpeg_candidates = [str(q) for q in range(2, 32, 2)]
+
+    # Verify `ffmpeg -h encoder=jpeg2000` in your container; adjust flag/range if needed
+    jp2_candidates = [str(q) for q in range(2, 22, 2)]
+
+    try:
+        input_path.write_bytes(upload_bytes)
+
+        mjpeg_result = _evaluate_codec_sweep(
+            input_path=input_path,
+            original_img=original_img,
+            codec="mjpeg",
+            ext=".jpeg",
+            option_flag="-q:v",
+            candidates=mjpeg_candidates,
+            target_size=target_size,
+            job_id=job_id,
+        )
+
+        jp2_result = _evaluate_codec_sweep(
+            input_path=input_path,
+            original_img=original_img,
+            codec="jpeg2000",
+            ext=".jp2",
+            option_flag="-q:v",
+            candidates=jp2_candidates,
+            target_size=target_size,
+            job_id=job_id,
+        )
+    finally:
+        if input_path.exists():
+            input_path.unlink(missing_ok=True)
+
+    return {
+        "target_size": target_size,
+        "mjpeg": mjpeg_result,
+        "jpeg2000": jp2_result,
+        # Backward-compatible summary fields
+        "psnr": mjpeg_result["psnr"] if mjpeg_result["psnr"] is not None else 0.0,
+        "psnr_jpeg2000": jp2_result["psnr"] if jp2_result["psnr"] is not None else 0.0,
+    }
+```
+
+#### Key Details in This Approach
+* **Independent sweeps & size gate:** Each codec tests its own list of candidate values, checks `stat().st_size`, and discards any file exceeding `target_size` without using `-fs`.
+* **Safe cleanup:** Temporary input and per-candidate output files in `SHARED_DATA_DIR` are removed in `finally` blocks so disk usage doesn't accumulate across battles.
+* **Explicit "no fit" reporting:** When every candidate is larger than `target_size`, `within_target` is `False` and a clear message explains that no setting met the budget.
+
+---
+
+## Prompt 2
+
+what is this'
+
+### Answer 2
+
+`"mjpeg": mjpeg_result,` is a key-value entry inside the dictionary returned by the `/battle` endpoint.
+
+It maps the `"mjpeg"` key in the JSON response to `mjpeg_result`, which is the summary dictionary produced by `_evaluate_codec_sweep()` for the `mjpeg` codec. Depending on whether any `mjpeg` encode fit within `target_size`, `mjpeg_result` contains:
+
+* **When a candidate fits (`within_target: True`):** `setting` (the quality value used), `size_bytes` (actual output file size), and `psnr` (highest PSNR achieved under `target_size`).
+* **When no candidate fits (`within_target: False`):** `setting: None`, `size_bytes: None`, `psnr: None`, and a `message` noting no setting met the byte limit.
+
+A client calling `/battle` sees this under `response.json()["mjpeg"]`, side by side with `"jpeg2000": jp2_result`.
+
+---
+
+## Prompt 3
+
+why is it not working? {
+  "mjpeg": {
+    "within_target": false,
+    "setting": null,
+    "size_bytes": null,
+    "psnr": null,
+    "message": "No mjpeg setting produced a file <= 300 bytes."
+  },
+  "jpeg2000": {
+    "within_target": false,
+    "setting": null,
+    "size_bytes": null,
+    "psnr": null,
+    "message": "No jpeg2000 setting produced a file <= 300 bytes."
+  },
+  "psnr": 0,
+  "psnr_jpeg2000": 0,
+  "ssim": 0,
+  "ssim_jpeg2000": 0
+}
+
+### Answer 3
+
+It **is** working—it hit the exact fallback path when no quality setting can squeeze the image down to `<= 300 bytes`.
+
+A `300`-byte file is tiny: JPEG and JPEG 2000 headers, quantization/wavelet tables, and minimum block overhead alone typically take more than 300 bytes, even on a small or heavily compressed image. Because `300` bytes is smaller than what the encoders produce at their lowest-quality/smallest settings in your sweep, every candidate exceeded `target_size` and was skipped.
+
+#### How to Check and Fix It
+
+1. **Test with a realistic `target_size`:** Try something larger (like `5000`, `10000`, or `25000` bytes) to verify that valid candidates are found and scored.
+2. **Inspect the actual output sizes from your sweep:** Log `size_bytes` for each candidate before skipping it so you can see the smallest file each codec actually produces for that image:
+   ```python
+   print(f"{codec} setting={val} -> {size_bytes} bytes")
+   ```
+3. **Check the encoder sweep range:** Make sure the candidates cover the lowest-quality (smallest-size) end of each encoder—for example, `q` up to `31` (or higher if needed) for `mjpeg`, and the rate/quality option confirmed via `ffmpeg -h encoder=jpeg2000` for `jpeg2000`.
+
+---
+
+## Prompt 4
+
+{
+  "mjpeg": {
+    "within_target": false,
+    "setting": null,
+    "size_bytes": null,
+    "psnr": null,
+    "message": "No mjpeg setting produced a file <= 1000 bytes."
+  },
+  "jpeg2000": {
+    "within_target": false,
+    "setting": null,
+    "size_bytes": null,
+    "psnr": null,
+    "message": "No jpeg2000 setting produced a file <= 1000 bytes."
+  },
+  "psnr": 0,
+  "psnr_jpeg2000": 0,
+  "ssim": 0,
+  "ssim_jpeg2000": 0
+
+### Answer 4
+
+Even at `1000` bytes (`~1 KB`), both codecs are still producing files larger than the target limit for your test image—or one of your encoder options isn't compressing further.
+
+#### Quick Checks to Pinpoint What's Happening
+
+* **Log candidate sizes & settings:** Print `(val, size_bytes)` for every sweep step so you can see whether `size_bytes` is e.g. `1,400` bytes (just above `1000`) or stuck around a constant number (like `8,000` bytes).
+* **Check `jpeg2000` flags:** Remember the caveat from earlier—if `-q:v` isn't changing `jpeg2000` output size in your FFmpeg build, check `ffmpeg -h encoder=jpeg2000` in the container and use the supported quality/rate parameter instead.
+* **Verify image resolution & `SHARED_DATA_DIR`:** A larger image (say `512x512` or `1080p`) naturally needs more than `1 KB` even at low quality, and make sure both your FastAPI app and the FFmpeg worker point to the exact same `SHARED_DATA_DIR` path so `stat().st_size` reads the newly generated file rather than an empty/stale one.
+
+---
+
+## Prompt 5
+
+with higher target size it works for jpeg but not jpeg2000: {
+  "mjpeg": {
+    "within_target": true,
+    "setting": "6",
+    "size_bytes": 16591,
+    "psnr": 40.93888105722992
+  },
+  "jpeg2000": {
+    "within_target": false,
+    "setting": null,
+    "size_bytes": null,
+    "psnr": null,
+    "message": "No jpeg2000 setting produced a file <= 20000 bytes."
+  },
+  "psnr": 40.93888105722992,
+  "psnr_jpeg2000": 0,
+  "ssim": 0,
+  "ssim_jpeg2000": 0
+}
+
+### Answer 5
+
+`mjpeg` hit `16,591` bytes at quality `6` with `40.94` dB PSNR, while `jpeg2000` still produced files larger than `20,000` bytes across all tested settings. In FFmpeg, the native `jpeg2000` encoder and `libopenjpeg` handle quality and compression flags differently—`jpeg2000` uses `-q:v` (where lower values mean higher quality) and `-pred` for wavelet/lossless behavior, whereas `libopenjpeg` relies on `-compression_level` rather than `-q:v`.
+
+#### Steps to Fix JPEG 2000 Size Control
+
+1. **Inspect the Encoder in Your FFmpeg Container:** Run `ffmpeg -h encoder=jpeg2000` (and check if `libopenjpeg` is available) inside your FFmpeg container to see which encoder is active and which quality or compression options it supports.
+2. **Expand the Sweep Range or Flag for JPEG 2000:** If your container uses `libopenjpeg`, switch the `jpeg2000` sweep from `-q:v` to `-compression_level`. If it uses native `jpeg2000`, test higher `-q:v` values beyond `20` (for example `10` to `50` in steps of `5`) to see how much smaller the `.jp2` file gets.
+3. **Verify Image Resolution Against Target Size:** Check the width and height of the uploaded image alongside the smallest `.jp2` byte size produced in your sweep. High-resolution or high-detail images may naturally exceed `20,000` bytes even at lower quality settings.
+
+---
+
+## Prompt 6
+
+it uses native jpeg2000 so i changed the candidate values as you said but still does not work
+
+### Answer 6
+
+If native `jpeg2000` still fails to stay under `20,000` bytes even after expanding the candidate range, the issue is usually either how FFmpeg's native `jpeg2000` encoder treats `-q:v` or how the output file size behaves for your image. In FFmpeg's native `jpeg2000` encoder, `-q:v` is a quality scale where higher numbers reduce quality, but output size does not always scale smoothly across all values—and if the decoded candidate is `None` or larger than `target_size`, `_evaluate_codec_sweep()` skips it.
+
+#### Steps to Diagnose Why `jpeg2000` Still Misses `target_size`
+
+1. **Print Every `jpeg2000` Candidate's File Size:** Log `val` and `size_bytes` inside `_evaluate_codec_sweep()` right after `candidate_path.stat().st_size` so you can see the exact byte sizes produced across your new candidate list.
+2. **Check Whether `jpeg2000` File Size Actually Changes:** Compare the logged byte sizes across low and high settings in your sweep. If all `.jp2` files stay around the same size (for example, `35,000` bytes), FFmpeg's native `jpeg2000` encoder is ignoring or barely shifting size for that input under `-q:v`.
+3. **Check If `cv2.imread()` Fails on `.jp2`:** Confirm `decoded is not None` in `_evaluate_codec_sweep()`. Some OpenCV builds lack JPEG 2000 decoding support or reject certain `.jp2` headers, which causes `if decoded is None: continue` to skip valid files.
+
+---
+
+## Prompt 7
+
+help me do this in the code
+
+### Answer 7
+
+Here is how to add candidate logging, inspect `size_bytes` across settings, and diagnose/handle `.jp2` decoding in `main.py`.
+
+#### Updated Sweep & Battle Code (`main.py`)
+
+```python
+def _decode_encoded_image(encoded_path: Path, original_img: np.ndarray) -> np.ndarray | None:
+    """Decode encoded image via OpenCV first, falling back to FFmpeg raw BGR if needed."""
+    decoded = cv2.imread(str(encoded_path), cv2.IMREAD_COLOR)
+    if decoded is not None:
+        return decoded
+
+    # Fallback: decode via FFmpeg container into raw bgr24 bytes
+    raw_path = encoded_path.with_suffix(".bgr")
+    h, w, c = original_img.shape
+    try:
+        run_ffmpeg_job(
+            encoded_path,
+            raw_path,
+            ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24"],
+        )
+        if not raw_path.exists():
+            return None
+        raw_bytes = raw_path.read_bytes()
+        expected_bytes = h * w * c
+        if len(raw_bytes) != expected_bytes:
+            print(f"[battle] raw decode size mismatch: got {len(raw_bytes)}, expected {expected_bytes}")
+            return None
+        return np.frombuffer(raw_bytes, dtype=np.uint8).reshape((h, w, c))
+    except Exception as exc:
+        print(f"[battle] ffmpeg fallback decode failed for {encoded_path.name}: {exc}")
+        return None
+    finally:
+        if raw_path.exists():
+            raw_path.unlink(missing_ok=True)
+
+
+def _evaluate_codec_sweep(
+    input_path: Path,
+    original_img: np.ndarray,
+    codec: str,
+    ext: str,
+    option_flag: str,
+    candidates: list[str],
+    target_size: int,
+    job_id: str,
+) -> dict:
+    best: dict | None = None
+    observed_sizes: list[dict] = []
+
+    for idx, val in enumerate(candidates):
+        candidate_path = SHARED_DATA_DIR / f"{job_id}_{codec}_{idx}{ext}"
+        try:
+            args = ["-frames:v", "1", "-c:v", codec, option_flag, val]
+            run_ffmpeg_job(input_path, candidate_path, args)
+
+            if not candidate_path.exists():
+                print(f"[battle] {codec} {option_flag}={val}: output file missing")
+                continue
+
+            size_bytes = candidate_path.stat().st_size
+            observed_sizes.append({"setting": val, "size_bytes": size_bytes})
+            print(f"[battle] {codec} {option_flag}={val} -> {size_bytes} bytes (target={target_size})")
+
+            if size_bytes > target_size:
+                continue
+
+            decoded = _decode_encoded_image(candidate_path, original_img)
+            if decoded is None:
+                print(f"[battle] {codec} {option_flag}={val}: failed to decode {candidate_path.name}")
+                continue
+
+            if decoded.shape != original_img.shape:
+                decoded = cv2.resize(
+                    decoded,
+                    (original_img.shape[1], original_img.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+
+            psnr = float(calculate_psnr(original_img, decoded))
+
+            if best is None or psnr > best["psnr"]:
+                best = {
+                    "within_target": True,
+                    "setting": val,
+                    "size_bytes": size_bytes,
+                    "psnr": psnr,
+                }
+        finally:
+            if candidate_path.exists():
+                candidate_path.unlink(missing_ok=True)
+
+    if best is None:
+        smallest = min((item["size_bytes"] for item in observed_sizes), default=None)
+        return {
+            "within_target": False,
+            "setting": None,
+            "size_bytes": None,
+            "psnr": None,
+            "smallest_observed_bytes": smallest,
+            "observed": observed_sizes,
+            "message": f"No {codec} setting produced a file <= {target_size} bytes.",
+        }
+
+    best["smallest_observed_bytes"] = min((item["size_bytes"] for item in observed_sizes), default=None)
+    return best
+```
+
+#### What This Adds to Your Diagnosis
+* **Exact candidate sizes:** Logs every tested `setting` and `size_bytes`, and includes `smallest_observed_bytes` in the response so you immediately see the floor each codec reaches.
+* **Size-change visibility:** Comparing `observed` across settings shows right away whether `jpeg2000` is changing size or staying flat.
+* **`.jp2` decode fallback:** If `cv2.imread()` returns `None` on a `.jp2` file, `_decode_encoded_image()` retries decoding via FFmpeg into raw `bgr24` so PSNR can still be computed.
+
+---
+
+## Prompt 8
+
+explain this further
+
+### Answer 8
+
+`_decode_encoded_image()` is a backup decoder used when `cv2.imread()` cannot read an encoded image file on disk. In your setup, OpenCV runs inside your FastAPI app while FFmpeg runs in a separate container/worker (`run_ffmpeg_job()`), so using FFmpeg as a fallback lets you decode formats like `.jp2` even if your OpenCV build lacks JPEG 2000 support.
+
+#### How the Fallback Works Step by Step
+
+1. **Try `cv2.imread()` first:** It is fast and returns a NumPy array directly in memory. If it succeeds (not `None`), `_decode_encoded_image()` returns that array immediately.
+2. **Call FFmpeg to output raw pixels:** If `cv2.imread()` returns `None`, `_decode_encoded_image()` calls `run_ffmpeg_job()` on `encoded_path` and writes a temporary `.bgr` file using `-f rawvideo -pix_fmt bgr24`.
+3. **Why `bgr24`?** OpenCV loads color images in **BGR** channel order (`B`, `G`, `R`), 8 bits (`1` byte) per channel. Outputting `bgr24` gives uncompressed raw bytes matching OpenCV's expected layout.
+4. **Reshape into an image array:** The function checks that the byte count equals `height * width * channels` (`h * w * c`) from `original_img.shape`, then reshapes the 1D byte buffer into `(h, w, c)` so `calculate_psnr(original_img, decoded)` can compare it pixel-for-pixel against the original image.
+5. **Clean up the `.bgr` file:** Because raw video is uncompressed (`width * height * 3` bytes), the temporary `.bgr` file is deleted in the `finally` block right after decoding.
+
+#### Limitations to Keep in Mind
+
+* **Same dimensions assumed:** Reshaping to `(h, w, c)` assumes the decoded image has the same width, height, and 3 channels as `original_img`. If FFmpeg outputs a different resolution or channel count, `len(raw_bytes) != expected_bytes` catches it and returns `None` rather than crashing with a shape mismatch.
+* **Color/pixel differences vs. `cv2.imread()`:** Decoding via FFmpeg's `jpeg2000` decoder instead of OpenCV's decoder can produce slightly different pixel values depending on how each library handles color space or wavelet rounding, which can shift PSNR by a small amount.
+
+---
+
+## Prompt 9
+
+perfect! Now i need to compute the ssim of the output files. Should i use ffmpeg to do it?
+
+### Answer 9
+
+Computing SSIM in Python alongside `calculate_psnr()` is usually the better choice here rather than calling FFmpeg.
+
+Your `main.py` already imports `calculate_psnr` from `services.metrics` and works with decoded NumPy image arrays (`original_img` and `decoded`). Computing SSIM directly in Python keeps both metrics consistent on the exact same decoded arrays without another container round-trip or parsing FFmpeg log output.
+
+#### When Each Approach Makes Sense
+
+* **Compute SSIM in Python (`services/metrics.py`):** Best default when you already have `original_img` and `decoded` in memory as NumPy arrays (for example, using `skimage.metrics.structural_similarity` with `channel_axis=2` for BGR/RGB images). It matches how `calculate_psnr()` is already structured in your project.
+* **Use FFmpeg's `ssim` filter (`lavfi` / `ssim`):** Useful if you only want a quick CLI check or already run everything through FFmpeg without decoding into Python, though parsing its printed `All:` SSIM score adds extra plumbing and can differ slightly from Python implementations depending on windowing/channel options.
+
+#### What to Watch Out For
+
+* **Match channel layout and dimensions:** Make sure `decoded` has the same shape (`height, width, channels`) as `original_img` before calling your SSIM function, just like you do before `calculate_psnr()`.
+* **Keep return values consistent:** Notice `/battle` already includes `"ssim"` and `"ssim_jpeg2000"` keys in its JSON response, so once you wire in SSIM for each winning candidate, you can populate those fields cleanly.
+
+---
+
+## Prompt 10
+
+Show me how to implement calculate_ssim() in services/metrics.py and use it inside the /battle endpoint in main.py.
+
+### Answer 10
+
+Add `calculate_ssim()` to `services/metrics.py` so both `mjpeg` and `jpeg2000` can compute structural similarity on the same decoded image arrays used by `calculate_psnr()`.
+
+#### 1. `services/metrics.py`
+
+```python
+import numpy as np
+from skimage.metrics import structural_similarity
+
+
+def calculate_ssim(original: np.ndarray, reconstructed: np.ndarray) -> float:
+    """Compute mean SSIM between two images with matching shape and uint8/float values."""
+    if original.shape != reconstructed.shape:
+        raise ValueError(
+            f"Shape mismatch for SSIM: original {original.shape} vs reconstructed {reconstructed.shape}"
+        )
+
+    if original.ndim == 3 and original.shape[2] in (1, 3, 4):
+        channel_axis = 2
+        win_size = min(7, original.shape[0], original.shape[1])
+        if win_size % 2 == 0:
+            win_size -= 1
+        score = structural_similarity(
+            original,
+            reconstructed,
+            channel_axis=channel_axis,
+            win_size=win_size if win_size >= 3 else None,
+            data_range=255 if np.issubdtype(original.dtype, np.integer) else 1.0,
+        )
+    else:
+        win_size = min(7, original.shape[0], original.shape[1])
+        if win_size % 2 == 0:
+            win_size -= 1
+        score = structural_similarity(
+            original,
+            reconstructed,
+            win_size=win_size if win_size >= 3 else None,
+            data_range=255 if np.issubdtype(original.dtype, np.integer) else 1.0,
+        )
+
+    return float(score)
+```
+
+#### 2. Wire SSIM into `main.py`
+
+Import `calculate_ssim` from `services.metrics`, record `ssim` alongside `psnr` for the winning candidate in `_evaluate_codec_sweep()`, and populate `"ssim"` and `"ssim_jpeg2000"` in the `/battle` response.
+
+```python
+from services.metrics import calculate_psnr, calculate_ssim
+```
+
+Inside `_evaluate_codec_sweep()`:
+
+```python
+            psnr = float(calculate_psnr(original_img, decoded))
+            ssim = float(calculate_ssim(original_img, decoded))
+
+            if best is None or psnr > best["psnr"]:
+                best = {
+                    "within_target": True,
+                    "setting": val,
+                    "size_bytes": size_bytes,
+                    "psnr": psnr,
+                    "ssim": ssim,
+                }
+```
+
+And in the `best is None` return dictionary inside `_evaluate_codec_sweep()`:
+
+```python
+    if best is None:
+        smallest = min((item["size_bytes"] for item in observed_sizes), default=None)
+        return {
+            "within_target": False,
+            "setting": None,
+            "size_bytes": None,
+            "psnr": None,
+            "ssim": None,
+            "smallest_observed_bytes": smallest,
+            "observed": observed_sizes,
+            "message": f"No {codec} setting produced a file <= {target_size} bytes.",
+        }
+```
+
+Finally, in `battle()`, return the top-level SSIM fields cleanly:
+
+```python
+    return {
+        "target_size": target_size,
+        "mjpeg": mjpeg_result,
+        "jpeg2000": jp2_result,
+        "psnr": mjpeg_result["psnr"] if mjpeg_result["psnr"] is not None else 0,
+        "psnr_jpeg2000": jp2_result["psnr"] if jp2_result["psnr"] is not None else 0,
+        "ssim": mjpeg_result["ssim"] if mjpeg_result["ssim"] is not None else 0,
+        "ssim_jpeg2000": jp2_result["ssim"] if jp2_result["ssim"] is not None else 0,
+    }
+```
+
+#### Key Details
+* **Small-image safety:** Adjusting `win_size` downward (and keeping it odd) prevents `structural_similarity()` from raising an error on tiny test images smaller than `7x7` pixels.
+* **Consistent selection rule:** Candidates are still filtered by `size_bytes <= target_size` and ranked by highest `psnr`, while `ssim` is reported for that winning encode so your metrics stay aligned.

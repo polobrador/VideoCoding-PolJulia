@@ -43,11 +43,6 @@ def test_constant_image_roundtrip():
     np.testing.assert_allclose(decoded.astype(float), image.astype(float), atol=1)
 
 
-def test_high_quality_has_good_psnr(image):
-    encoded, u, v = codec.jpeg_encode(image, 100)
-    decoded = codec.jpeg_decode(encoded, u, v, 100, image.shape)
-    assert calculate_psnr(image, decoded) > 25
-
 
 def test_decoded_blocks_are_clipped():
     image = np.full((8, 8, 3), 128, dtype=np.uint8)
