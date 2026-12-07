@@ -61,18 +61,32 @@ def rgb_to_yuv(color: RGB):
     return {"y": yuv[0], "u": yuv[1], "v": yuv[2]}
 
 
+def _save_uploaded_image(image: UploadFile, output_dir: Path) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_root = output_dir.resolve()
+
+    suffix = Path(image.filename or "").suffix.lower()
+    if suffix not in {".jpg", ".jpeg", ".png", ".webp"}:
+        suffix = ".img"
+
+    input_path = (output_root / f"{uuid.uuid4().hex}{suffix}").resolve()
+    if not input_path.is_relative_to(output_root):
+        raise HTTPException(status_code=500, detail="Upload path escaped output directory")
+
+    with input_path.open("xb") as f:
+        f.write(image.file.read())
+
+    return input_path
+
+
 @app.post("/image/resize")
 def resize_image(image: UploadFile = File(...), ratio: float = Query(default=1.0, gt=0)):
     output_dir = Path("output")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    input_path = output_dir / image.filename     # Creates the full path where the uploaded image will be saved
-    
-    with open(input_path, "wb") as f:     # Opens the destination file in binary write mode ("wb")
-        f.write(image.file.read())      # Reads the uploaded image's binary content
-                                        # and writes it to the destination file.
-
-    resize(input_path, output_dir, ratio)   
+    input_path = _save_uploaded_image(image, output_dir)
+    try:
+        resize(input_path, output_dir, ratio)
+    finally:
+        input_path.unlink(missing_ok=True)
 
     resized_image_path = output_dir / f"resized_{ratio}.jpeg"       # Builds the expected path of the resized image.
     
@@ -87,15 +101,11 @@ def resize_image(image: UploadFile = File(...), ratio: float = Query(default=1.0
 @app.post("/image/chroma")
 def chroma_subsampling(image: UploadFile = File(...), ratio: str = Query(default="4:4:4")):
     output_dir = Path("output")
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    input_path = output_dir / image.filename
-    
-    with open(input_path, "wb") as f:
-        f.write(image.file.read())
-
-
-    resized_image_path = chroma_subsample(input_path, output_dir, ratio)
+    input_path = _save_uploaded_image(image, output_dir)
+    try:
+        resized_image_path = chroma_subsample(input_path, output_dir, ratio)
+    finally:
+        input_path.unlink(missing_ok=True)
     
     if not resized_image_path.exists():
         raise HTTPException(status_code=500, detail="Resized image not found")

@@ -4,7 +4,7 @@
 
 This review examined the Practice 1 API and its Docker/Compose configuration. It did not send requests to an externally reachable service.
 
-One harmless runtime check used a 9-byte non-image upload against `/jpeg/encode` in a disposable API container. It returned HTTP 500. No large files, path-traversal filenames, or concurrent requests were sent: those tests could consume resources, overwrite data, or expose another request's output. The related findings below are based on code inspection, not on successful exploitation.
+One harmless runtime check used a 9-byte non-image upload against `/jpeg/encode` in a disposable API container. It returned HTTP 500. No large files or path-traversal requests were sent to a running API, and no concurrent requests were sent. The remediation regression test uses an absolute sentinel path only as an in-process `TestClient` filename under `tmp_path`; it verifies that the sentinel remains unchanged. The original findings were identified by code inspection, not by successful exploitation.
 
 ## Findings
 
@@ -18,6 +18,8 @@ One harmless runtime check used a 9-byte non-image upload against `/jpeg/encode`
 Both image upload handlers form a destination by joining `output` with the client-supplied filename and open it for writing. There is no server-generated filename or path-containment check. A reachable API client could attempt to make the API process overwrite a file outside `output`. The API container runs as root by default, increasing the impact within that container. This was identified by static review; no path traversal request was sent.
 
 **Mitigations:** generate an opaque server-side name; resolve the destination and enforce that it remains under a dedicated upload directory; run the API as a non-root user and restrict writable paths.
+
+**Status: Fixed.** Both upload routes now use `_save_uploaded_image` in `main.py`. It generates a UUID filename, accepts only a short allowlist of extensions, resolves and checks that the destination stays under the output directory, and creates the file exclusively. The handlers remove the temporary uploaded input after processing. Regression tests use an absolute sentinel path as the client filename in an in-process `tmp_path` test and verify the sentinel outside `output` remains unchanged. No path-write request was sent to a running API.
 
 ### 2. Concurrent requests share output paths
 
@@ -37,3 +39,5 @@ Resize output names are based on the ratio, and chroma output names are based on
 2. Test request-specific output names and cleanup with isolated temporary directories and controlled concurrency.
 3. Configure upload-byte, decoded-dimension, and request time limits, then test only just-over-limit inputs.
 4. Assert a tiny corrupt image receives a deliberate 4xx response instead of HTTP 500.
+
+The full Docker test suite passed after the fix: 84 passed, 73.95% total coverage. The medium-severity shared-output race finding remains open.

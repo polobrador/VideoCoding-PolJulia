@@ -41,21 +41,25 @@ def test_rgb_to_yuv_rejects_out_of_range_values(client):
 
 def test_resize_endpoint(client, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    sentinel = tmp_path / "sentinel.jpeg"
+    sentinel.write_bytes(b"keep this file unchanged")
 
     def fake_resize(input_path, output_dir, ratio):
         assert Path(input_path).read_bytes() == b"source-image"
+        assert Path(input_path).parent == Path(output_dir).resolve()
         assert ratio == 0.5
         (Path(output_dir) / f"resized_{ratio}.jpeg").write_bytes(b"resized-image")
 
     monkeypatch.setattr(main, "resize", fake_resize)
     response = client.post(
         "/image/resize?ratio=0.5",
-        files={"image": ("source.jpeg", b"source-image", "image/jpeg")},
+        files={"image": (str(sentinel), b"source-image", "image/jpeg")},
     )
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/jpeg"
     assert response.content == b"resized-image"
+    assert sentinel.read_bytes() == b"keep this file unchanged"
 
 
 def test_resize_rejects_nonpositive_ratio(client):
@@ -69,10 +73,13 @@ def test_resize_rejects_nonpositive_ratio(client):
 
 def test_chroma_endpoint(client, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
+    sentinel = tmp_path / "sentinel.jpeg"
+    sentinel.write_bytes(b"keep this file unchanged")
     output_path = tmp_path / "output" / "chroma_4_2_0.jpeg"
 
     def fake_chroma_subsample(input_path, output_dir, ratio):
         assert Path(input_path).read_bytes() == b"source-image"
+        assert Path(input_path).parent == Path(output_dir).resolve()
         assert ratio == "4:2:0"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(b"chroma-image")
@@ -81,12 +88,13 @@ def test_chroma_endpoint(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "chroma_subsample", fake_chroma_subsample)
     response = client.post(
         "/image/chroma?ratio=4:2:0",
-        files={"image": ("source.jpeg", b"source-image", "image/jpeg")},
+        files={"image": (str(sentinel), b"source-image", "image/jpeg")},
     )
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "image/jpeg"
     assert response.content == b"chroma-image"
+    assert sentinel.read_bytes() == b"keep this file unchanged"
 
 
 def test_jpeg_encode_endpoint(client):
