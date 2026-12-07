@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import cv2
 import numpy as np
@@ -62,6 +64,34 @@ def test_resize_endpoint(client, monkeypatch, tmp_path):
     assert sentinel.read_bytes() == b"keep this file unchanged"
 
 
+def test_concurrent_resize_requests_use_isolated_output_dirs(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    writes_complete = Barrier(2)
+
+    def fake_resize(input_path, output_dir, ratio):
+        image_bytes = Path(input_path).read_bytes()
+        output_path = Path(output_dir) / f"resized_{ratio}.jpeg"
+        output_path.write_bytes(image_bytes)
+        writes_complete.wait(timeout=5)
+
+    monkeypatch.setattr(main, "resize", fake_resize)
+
+    def send(image_bytes):
+        with TestClient(main.app) as concurrent_client:
+            return concurrent_client.post(
+                "/image/resize?ratio=1.0",
+                files={"image": ("image.png", image_bytes, "image/png")},
+            )
+
+    images = [b"red-image", b"blue-image"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(send, images))
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert [response.content for response in responses] == images
+    assert list((tmp_path / "output").iterdir()) == []
+
+
 def test_resize_rejects_nonpositive_ratio(client):
     response = client.post(
         "/image/resize?ratio=0",
@@ -95,6 +125,35 @@ def test_chroma_endpoint(client, monkeypatch, tmp_path):
     assert response.headers["content-type"] == "image/jpeg"
     assert response.content == b"chroma-image"
     assert sentinel.read_bytes() == b"keep this file unchanged"
+
+
+def test_concurrent_chroma_requests_use_isolated_output_dirs(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    writes_complete = Barrier(2)
+
+    def fake_chroma_subsample(input_path, output_dir, ratio):
+        image_bytes = Path(input_path).read_bytes()
+        output_path = Path(output_dir) / f"chroma_{ratio.replace(':', '_')}.jpeg"
+        output_path.write_bytes(image_bytes)
+        writes_complete.wait(timeout=5)
+        return output_path
+
+    monkeypatch.setattr(main, "chroma_subsample", fake_chroma_subsample)
+
+    def send(image_bytes):
+        with TestClient(main.app) as concurrent_client:
+            return concurrent_client.post(
+                "/image/chroma?ratio=4:2:0",
+                files={"image": ("image.png", image_bytes, "image/png")},
+            )
+
+    images = [b"red-image", b"blue-image"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(send, images))
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert [response.content for response in responses] == images
+    assert list((tmp_path / "output").iterdir()) == []
 
 
 def test_jpeg_encode_endpoint(client):

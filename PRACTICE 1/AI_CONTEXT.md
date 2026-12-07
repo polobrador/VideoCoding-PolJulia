@@ -2697,3 +2697,33 @@ for the next exercise (document it in the ai context). i need you to act as an a
 ## Assistant
 
 Created `AI_ATTACKS.md` with a defensive review of upload filename handling, shared output paths, malformed-image handling, upload-size limits, and the FFmpeg worker. A safe 9-byte corrupt JPEG check in a disposable API container returned HTTP 500. No huge uploads, traversal writes, concurrent requests, or external network tests were run; those risks are documented from code inspection with safe mitigations.
+
+
+# Upload Filename Path Traversal Fix (13th conversation)
+
+---
+
+## Prompt 1
+
+solve the highest threat, the one one that enables the user to write files outside of the container
+
+## Assistant
+
+Fixed the high-severity upload filename path traversal issue in `main.py`. Added `_save_uploaded_image`, which generates a UUID filename rather than using the client filename as a destination, allows only a short list of image extensions, verifies the resolved path remains inside the output directory, and creates the file exclusively. The resize and chroma handlers use this helper and clean up their temporary input files after processing.
+
+Added regression coverage using pytest's `tmp_path`: the request includes a path-like filename while a sentinel file outside the upload output directory is checked to ensure it remains unchanged. No path-traversal write was sent to a running API.
+
+
+# Concurrent Image Output Collision Fix (14th conversation)
+
+---
+
+## Prompt 1
+
+now fix the concurrent request one, the one that is tested in the test_race.py
+
+## Assistant
+
+Fixed the shared-output collision in both `/image/resize` and `/image/chroma`. Each request now gets a unique temporary output directory, so the image helpers may use their existing ratio-based output filenames without concurrent requests overwriting one another. The API returns the generated file with `FileResponse` and removes the request directory in a background task after sending the response; failures clean up the directory immediately.
+
+Added deterministic concurrent regression tests for both endpoints. They reproduced the cross-request response mix-up before the fix and passed afterward. Also ran `attacks/test_race.py` against a locally built disposable Compose stack: 20 requests with 8 workers, 0 mismatches, and 0 errors. The full Docker suite passed: 86 passed, 74.60% total coverage. The Compose stack was stopped after testing.

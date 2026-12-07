@@ -1,13 +1,16 @@
 import json
 import os
+import shutil
+import tempfile
 import uuid
 import urllib.request
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from pathlib import Path
+from starlette.background import BackgroundTask
 
 from services.color import ColorTranslator
 from services.image.resize import resize
@@ -79,41 +82,59 @@ def _save_uploaded_image(image: UploadFile, output_dir: Path) -> Path:
     return input_path
 
 
+def _create_request_output_dir(output_dir: Path) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="request-", dir=output_dir))
+
+
 @app.post("/image/resize")
 def resize_image(image: UploadFile = File(...), ratio: float = Query(default=1.0, gt=0)):
-    output_dir = Path("output")
-    input_path = _save_uploaded_image(image, output_dir)
+    output_dir = _create_request_output_dir(Path("output"))
+    response_ready = False
     try:
-        resize(input_path, output_dir, ratio)
+        input_path = _save_uploaded_image(image, output_dir)
+        try:
+            resize(input_path, output_dir, ratio)
+        finally:
+            input_path.unlink(missing_ok=True)
+
+        resized_image_path = output_dir / f"resized_{ratio}.jpeg"
+        if not resized_image_path.exists():
+            raise HTTPException(status_code=500, detail="Resized image not found")
+
+        response = FileResponse(
+            resized_image_path,
+            media_type="image/jpeg",
+            background=BackgroundTask(shutil.rmtree, output_dir),
+        )
+        response_ready = True
+        return response
     finally:
-        input_path.unlink(missing_ok=True)
-
-    resized_image_path = output_dir / f"resized_{ratio}.jpeg"       # Builds the expected path of the resized image.
-    
-    if not resized_image_path.exists():
-        raise HTTPException(status_code=500, detail="Resized image not found")
-
-    return StreamingResponse(
-        open(resized_image_path, "rb"),
-        media_type="image/jpeg",
-    )
+        if not response_ready:
+            shutil.rmtree(output_dir)
 
 @app.post("/image/chroma")
 def chroma_subsampling(image: UploadFile = File(...), ratio: str = Query(default="4:4:4")):
-    output_dir = Path("output")
-    input_path = _save_uploaded_image(image, output_dir)
+    output_dir = _create_request_output_dir(Path("output"))
+    response_ready = False
     try:
+        input_path = _save_uploaded_image(image, output_dir)
         resized_image_path = chroma_subsample(input_path, output_dir, ratio)
-    finally:
         input_path.unlink(missing_ok=True)
-    
-    if not resized_image_path.exists():
-        raise HTTPException(status_code=500, detail="Resized image not found")
 
-    return StreamingResponse(
-        open(resized_image_path, "rb"),
-        media_type="image/jpeg",
-    )
+        if not resized_image_path.exists():
+            raise HTTPException(status_code=500, detail="Resized image not found")
+
+        response = FileResponse(
+            resized_image_path,
+            media_type="image/jpeg",
+            background=BackgroundTask(shutil.rmtree, output_dir),
+        )
+        response_ready = True
+        return response
+    finally:
+        if not response_ready:
+            shutil.rmtree(output_dir)
 
 
 @app.post("/jpeg/encode")

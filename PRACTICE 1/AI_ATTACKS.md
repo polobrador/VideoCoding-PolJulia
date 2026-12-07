@@ -4,14 +4,14 @@
 
 This review examined the Practice 1 API and its Docker/Compose configuration. It did not send requests to an externally reachable service.
 
-One harmless runtime check used a 9-byte non-image upload against `/jpeg/encode` in a disposable API container. It returned HTTP 500. No large files or path-traversal requests were sent to a running API, and no concurrent requests were sent. The remediation regression test uses an absolute sentinel path only as an in-process `TestClient` filename under `tmp_path`; it verifies that the sentinel remains unchanged. The original findings were identified by code inspection, not by successful exploitation.
+One harmless runtime check used a 9-byte non-image upload against `/jpeg/encode` in a disposable API container. It returned HTTP 500. No large files or path-traversal requests were sent to a running API. After fixing the output collision, `attacks/test_race.py` was run against a locally built, disposable Compose stack on `localhost:8000`; all 20 concurrent requests matched their expected image, with no errors. The stack was stopped after the test. The upload-path regression test uses an absolute sentinel path only as an in-process `TestClient` filename under `tmp_path`; it verifies that the sentinel remains unchanged.
 
 ## Findings
 
 | # | Severity | File | Lines | Vulnerability | Confidence |
 |---|----------|------|-------|---------------|------------|
-| 1 | 🟠 HIGH | `main.py` | 69-72, 92-95 | Client-supplied upload filenames are used to write files without restricting the destination to the output directory. | 9/10 |
-| 2 | 🟡 MEDIUM | `main.py`; `services/image/resize.py`; `services/image/subsample.py` | 64-105; 11; 19-20 | Predictable output filenames can collide between concurrent requests, potentially causing a caller to receive another request's processed image. | 8/10 |
+| 1 | 🟠 HIGH | `main.py` | 67-79, 91-139 | Client-supplied upload filenames could be used to write files outside the output directory. **Fixed.** | 9/10 |
+| 2 | 🟡 MEDIUM | `main.py`; `services/image/resize.py`; `services/image/subsample.py` | 85-139; 11; 19-20 | Predictable output filenames could collide between concurrent requests, potentially returning another request's processed image. **Fixed.** | 8/10 |
 
 ### 1. Upload filename can escape the output directory
 
@@ -25,7 +25,7 @@ Both image upload handlers form a destination by joining `output` with the clien
 
 Resize output names are based on the ratio, and chroma output names are based on the chroma ratio. Requests using the same setting write to the same path, then stream that path as the response. Overlapping requests can race, so one caller may get another caller's result. This was identified by static review; no concurrent requests were sent.
 
-**Mitigations:** use a unique per-request directory and output name, and clean up each request's files only after its response has finished.
+**Status: Fixed.** Resize and chroma requests now process files in separate, uniquely created output directories. Each response streams its file with a background cleanup task, so the directory remains available until the response is sent and is then removed. Failed processing also removes the request directory. Two deterministic concurrent endpoint tests verify that responses keep their own content and temporary directories are cleaned up. The supplied `attacks/test_race.py` was also run against a disposable local Compose stack: 20 requests, 8 workers, 0 mismatches, and 0 errors.
 
 ## Other robustness concerns
 
@@ -36,8 +36,8 @@ Resize output names are based on the ratio, and chroma output names are based on
 ## Safe follow-up tests
 
 1. Add unit tests for traversal-like filenames using a temporary directory, asserting that writes outside the upload directory are rejected; do not target real application or host files.
-2. Test request-specific output names and cleanup with isolated temporary directories and controlled concurrency.
+2. Keep the concurrent-output regression tests and `attacks/test_race.py` in place when changing image processing or response cleanup.
 3. Configure upload-byte, decoded-dimension, and request time limits, then test only just-over-limit inputs.
 4. Assert a tiny corrupt image receives a deliberate 4xx response instead of HTTP 500.
 
-The full Docker test suite passed after the fix: 84 passed, 73.95% total coverage. The medium-severity shared-output race finding remains open.
+The full Docker test suite passed after both fixes: 86 passed, 74.60% total coverage.
