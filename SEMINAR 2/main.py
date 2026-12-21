@@ -25,6 +25,11 @@ CHROMA_PIXEL_FORMATS = {
     "4:2:2": "yuvj422p",
     "4:2:0": "yuvj420p",
 }
+VIDEO_CHROMA_PIXEL_FORMATS = {
+    "4:4:4": "yuv444p",
+    "4:2:2": "yuv422p",
+    "4:2:0": "yuv420p",
+}
 
 def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict:
     """Ask the FFmpeg container to run ffmpeg on files inside SHARED_DATA_DIR."""
@@ -195,6 +200,64 @@ def resize_video(
             output_path,
             media_type="video/mp4",
             filename="big_buck_bunny_resized.mp4",
+            background=BackgroundTask(shutil.rmtree, job_dir),
+        )
+        response_ready = True
+        return response
+    finally:
+        if not response_ready:
+            shutil.rmtree(job_dir)
+
+
+@app.post("/video/chroma")
+def video_chroma_subsampling(
+    video: UploadFile = File(...),
+    ratio: str = Query(default="4:2:0"),
+):
+    if ratio not in VIDEO_CHROMA_PIXEL_FORMATS:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid chroma ratio. Choose 4:4:4, 4:2:2, or 4:2:0",
+        )
+
+    video_bytes = video.file.read()
+    if not video_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-chroma-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    output_path = job_dir / "chroma_subsampled.mp4"
+    response_ready = False
+    try:
+        input_path.write_bytes(video_bytes)
+        run_ffmpeg_job(
+            input_path,
+            output_path,
+            [
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                VIDEO_CHROMA_PIXEL_FORMATS[ratio],
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+            ],
+        )
+        if not output_path.is_file():
+            raise HTTPException(status_code=500, detail="FFmpeg output video not found")
+
+        response = FileResponse(
+            output_path,
+            media_type="video/mp4",
+            filename=f"big_buck_bunny_chroma_{ratio.replace(':', '_')}.mp4",
             background=BackgroundTask(shutil.rmtree, job_dir),
         )
         response_ready = True

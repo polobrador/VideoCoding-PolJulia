@@ -209,6 +209,73 @@ def test_video_resize_rejects_empty_video(client, monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    ("ratio", "pixel_format"),
+    [
+        ("4:4:4", "yuv444p"),
+        ("4:2:2", "yuv422p"),
+        ("4:2:0", "yuv420p"),
+    ],
+)
+def test_video_chroma_endpoint_uses_ffmpeg_worker(
+    client, monkeypatch, tmp_path, ratio, pixel_format
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        assert input_path.read_bytes() == b"big-buck-bunny-video"
+        assert input_path.suffix == ".mp4"
+        assert args == [
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            pixel_format,
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+        ]
+        output_path.write_bytes(b"chroma-video")
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        f"/video/chroma?ratio={ratio}",
+        files={"video": ("big-buck-bunny.mp4", b"big-buck-bunny-video", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-disposition"].endswith(
+        f'filename="big_buck_bunny_chroma_{ratio.replace(":", "_")}.mp4"'
+    )
+    assert response.content == b"chroma-video"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_chroma_rejects_unsupported_ratio(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    response = client.post(
+        "/video/chroma?ratio=4:1:1",
+        files={"video": ("big-buck-bunny.mp4", b"video", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_chroma_rejects_empty_video(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    response = client.post(
+        "/video/chroma?ratio=4:2:0",
+        files={"video": ("big-buck-bunny.mp4", b"", "video/mp4")},
+    )
+
+    assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_jpeg_encode_endpoint(client):
     response = client.post(
         "/jpeg/encode?quality=50",

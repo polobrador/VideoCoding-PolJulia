@@ -8,3 +8,11 @@
 
 Implemented `POST /video/resize` in Seminar 2. It accepts an uploaded video and even `width` and `height` query parameters, sends the resize job to the FFmpeg worker, and returns the resized MP4. Added API tests for the endpoint; all 89 Seminar 2 tests passed.
 
+## Prompt 2
+
+> now, create an endpoint to change the chroma subsampling of a video.
+
+## Answer 2
+
+Added `POST /video/chroma`. It accepts an uploaded video and a `ratio` of `4:4:4`, `4:2:2`, or `4:2:0`, delegates encoding to the FFmpeg worker, and returns an MP4 with the requested chroma pixel format.
+
