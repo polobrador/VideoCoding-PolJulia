@@ -72,3 +72,11 @@ Updated `POST /video/codec-visualization` to draw block outlines from genuine de
 
 Added `POST /video/yuv-histogram`. It uses FFmpeg's `histogram` filter in parade mode to visualize the Y, U, and V component histograms over time and returns the result as an MP4.
 
+## Prompt 10
+
+> Now, create an endpoint that returns the frame type sequence (I / P / B) and the size of each frame for a video. Call the endpoint GOP-explorer.
+
+## Answer 10
+
+Added `POST /video/GOP-explorer`. It uses FFprobe to return the video codec, ordered I/P/B frame-type sequence, each frame's compressed packet size in bytes, and timestamps.
+

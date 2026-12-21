@@ -74,10 +74,16 @@ def run_ffmpeg_job(
     return result
 
 
-def run_ffprobe_job(input_path: Path, include_motion_vectors: bool = False) -> dict:
+def run_ffprobe_job(
+    input_path: Path,
+    include_motion_vectors: bool = False,
+    include_frames: bool = False,
+) -> dict:
     payload = {"input_path": str(input_path)}
     if include_motion_vectors:
         payload["include_motion_vectors"] = True
+    if include_frames:
+        payload["include_frames"] = True
     req = urllib.request.Request(
         f"{FFMPEG_SERVICE_URL}/probe",
         data=json.dumps(payload).encode("utf-8"),
@@ -85,7 +91,8 @@ def run_ffprobe_job(input_path: Path, include_motion_vectors: bool = False) -> d
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=65) as resp:
+        timeout = 610 if include_frames else 65
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
@@ -402,6 +409,65 @@ def yuv_histogram_video(video: UploadFile = File(...)):
     finally:
         if not response_ready:
             shutil.rmtree(job_dir)
+
+
+@app.post("/video/GOP-explorer")
+def gop_explorer(video: UploadFile = File(...)):
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-gop-explorer-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        metadata = run_ffprobe_job(input_path, include_frames=True)
+        streams = metadata.get("streams", [])
+        video_stream = next(
+            (stream for stream in streams if stream.get("codec_type") == "video"),
+            None,
+        )
+        if video_stream is None:
+            raise HTTPException(status_code=422, detail="Uploaded file contains no video stream")
+
+        probe_frames = metadata.get("frames", [])
+        if not probe_frames:
+            raise HTTPException(status_code=422, detail="FFprobe found no video frames")
+
+        frames = []
+        for index, frame in enumerate(probe_frames):
+            frame_type = frame.get("pict_type")
+            size_bytes = _as_int(frame.get("pkt_size"))
+            if frame_type not in {"I", "P", "B"} or size_bytes is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"FFprobe could not determine type and size for frame {index}",
+                )
+            frames.append(
+                {
+                    "index": index,
+                    "type": frame_type,
+                    "size_bytes": size_bytes,
+                    "timestamp_seconds": _as_float(
+                        frame.get("best_effort_timestamp_time")
+                    ),
+                }
+            )
+
+        return {
+            "codec": video_stream.get("codec_name"),
+            "frame_count": len(frames),
+            "frame_type_sequence": "".join(frame["type"] for frame in frames),
+            "size_basis": "FFprobe compressed packet size (pkt_size), in bytes",
+            "frames": frames,
+        }
+    finally:
+        shutil.rmtree(job_dir)
 
 
 @app.post("/video/info")

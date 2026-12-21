@@ -277,6 +277,7 @@ class FFmpegHandler(BaseHTTPRequestHandler):
         is_probe = self.path == "/probe"
         is_visualize = self.path == "/visualize"
         include_motion_vectors = data.get("include_motion_vectors", False)
+        include_frames = data.get("include_frames", False)
 
         if not input_path_str:
             self._send_json(400, {"error": "'input_path' is required"})
@@ -296,8 +297,17 @@ class FFmpegHandler(BaseHTTPRequestHandler):
         ):
             self._send_json(400, {"error": "'input_args' must be a list of strings"})
             return
-        if is_probe and not isinstance(include_motion_vectors, bool):
-            self._send_json(400, {"error": "'include_motion_vectors' must be a boolean"})
+        if is_probe and (
+            not isinstance(include_motion_vectors, bool)
+            or not isinstance(include_frames, bool)
+        ):
+            self._send_json(400, {"error": "Probe options must be booleans"})
+            return
+        if is_probe and include_motion_vectors and include_frames:
+            self._send_json(
+                400,
+                {"error": "'include_motion_vectors' and 'include_frames' cannot be combined"},
+            )
             return
 
         try:
@@ -330,6 +340,19 @@ class FFmpegHandler(BaseHTTPRequestHandler):
                         str(input_path),
                     ]
                 )
+            elif include_frames:
+                cmd.extend(
+                    [
+                        "-select_streams",
+                        "v:0",
+                        "-show_frames",
+                        "-show_entries",
+                        "stream=codec_type,codec_name:frame=pict_type,pkt_size,best_effort_timestamp_time",
+                        "-of",
+                        "json",
+                        str(input_path),
+                    ]
+                )
             else:
                 cmd.extend(
                     [
@@ -345,7 +368,7 @@ class FFmpegHandler(BaseHTTPRequestHandler):
                     cmd,
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    timeout=600 if include_frames else 60,
                     check=False,
                 )
             except subprocess.TimeoutExpired:

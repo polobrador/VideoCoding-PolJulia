@@ -335,6 +335,80 @@ def test_yuv_histogram_endpoint_rejects_empty_video(client, monkeypatch, tmp_pat
     assert list(tmp_path.iterdir()) == []
 
 
+def test_gop_explorer_returns_frame_types_and_sizes(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    probe_data = {
+        "streams": [{"codec_type": "video", "codec_name": "h264"}],
+        "frames": [
+            {"pict_type": "I", "pkt_size": "1200", "best_effort_timestamp_time": "0.0"},
+            {"pict_type": "B", "pkt_size": "320", "best_effort_timestamp_time": "0.04"},
+            {"pict_type": "P", "pkt_size": "540", "best_effort_timestamp_time": "0.08"},
+        ],
+    }
+
+    def fake_run_ffprobe_job(input_path, include_frames=False):
+        assert input_path.read_bytes() == b"sample-video"
+        assert input_path.suffix == ".mp4"
+        assert include_frames is True
+        return probe_data
+
+    monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
+    response = client.post(
+        "/video/GOP-explorer",
+        files={"video": ("sample.mp4", b"sample-video", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "codec": "h264",
+        "frame_count": 3,
+        "frame_type_sequence": "IBP",
+        "size_basis": "FFprobe compressed packet size (pkt_size), in bytes",
+        "frames": [
+            {
+                "index": 0,
+                "type": "I",
+                "size_bytes": 1200,
+                "timestamp_seconds": 0.0,
+            },
+            {
+                "index": 1,
+                "type": "B",
+                "size_bytes": 320,
+                "timestamp_seconds": 0.04,
+            },
+            {
+                "index": 2,
+                "type": "P",
+                "size_bytes": 540,
+                "timestamp_seconds": 0.08,
+            },
+        ],
+    }
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_gop_explorer_rejects_missing_frame_data(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path, include_frames=False: {
+            "streams": [{"codec_type": "video", "codec_name": "h264"}],
+            "frames": [{"pict_type": "I"}],
+        },
+    )
+
+    response = client.post(
+        "/video/GOP-explorer",
+        files={"video": ("sample.mp4", b"sample-video", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert "could not determine type and size for frame 0" in response.json()["detail"]
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_video_probe_returns_ffprobe_metadata(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
     ffprobe_data = {
