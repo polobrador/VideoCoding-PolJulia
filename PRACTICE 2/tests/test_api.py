@@ -534,6 +534,239 @@ def test_video_ladder_cleans_up_after_worker_failure(client, monkeypatch, tmp_pa
     assert list(tmp_path.iterdir()) == []
 
 
+def test_hls_ladder_packages_renditions_and_serves_player_assets(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    encoded_profiles = []
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "avg_frame_rate": "24/1",
+                },
+                {"codec_type": "audio"},
+            ]
+        },
+    )
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        assert input_path.read_bytes() == b"hls-source"
+        assert args[args.index("-g") + 1] == "96"
+        assert args[args.index("-keyint_min") + 1] == "96"
+        assert args[args.index("-sc_threshold") + 1] == "0"
+        assert args[args.index("-force_key_frames") + 1] == "expr:gte(t,n_forced*4)"
+        assert args[args.index("-hls_time") + 1] == "4"
+        assert args[args.index("-hls_segment_filename") + 1] == str(
+            output_path.parent / "segment_%03d.ts"
+        )
+        encoded_profiles.append(output_path.parent.name)
+        output_path.write_text(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nsegment_000.ts\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        (output_path.parent / "segment_000.ts").write_bytes(b"segment")
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/ladder/hls",
+        files={"video": ("source.mp4", b"hls-source", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    job_id = data["job_id"]
+    assert len(job_id) == 32
+    assert data["player_url"] == f"/player/{job_id}"
+    assert data["playlist_url"] == f"/hls/{job_id}/master.m3u8"
+    assert data["manifest_url"] == f"/hls/{job_id}/manifest.json"
+    assert data["delete_url"] == f"/video/ladder/hls/{job_id}"
+    assert encoded_profiles == list(main.VIDEO_LADDER_PROFILES)
+    assert data["manifest"]["format"] == "HLS"
+    assert data["manifest"]["video_codec"] == "h264"
+    assert data["manifest"]["audio_codec"] == "aac"
+    assert [
+        profile["video_bitrate_kbps"] for profile in data["manifest"]["profiles"]
+    ] == [5000, 2800, 1400, 800]
+    assert data["manifest"]["profiles"][0]["width"] == 1920
+    assert data["manifest"]["profiles"][0]["height"] == 1080
+    manifest_response = client.get(data["manifest_url"])
+    assert manifest_response.status_code == 200
+    assert manifest_response.json() == data["manifest"]
+
+    master = client.get(data["playlist_url"])
+    assert master.status_code == 200
+    assert master.headers["content-type"].startswith("application/vnd.apple.mpegurl")
+    assert "#EXT-X-INDEPENDENT-SEGMENTS" in master.text
+    assert (
+        'BANDWIDTH=5640800,AVERAGE-BANDWIDTH=5128000,NAME="1080p",'
+        "RESOLUTION=1920x1080"
+    ) in master.text
+    assert "1080p/index.m3u8" in master.text
+    assert client.get(f"/hls/{job_id}/720p/index.m3u8").status_code == 200
+    segment = client.get(f"/hls/{job_id}/720p/segment_000.ts")
+    assert segment.status_code == 200
+    assert segment.content == b"segment"
+    assert segment.headers["content-type"].startswith("video/mp2t")
+    assert client.get(f"/hls/{job_id}/input.mp4").status_code == 404
+
+    player = client.get(data["player_url"])
+    assert player.status_code == 200
+    assert "cdn.jsdelivr.net/npm/hls.js" in player.text
+    assert "Adaptive quality selected." in player.text
+    assert list((tmp_path / "hls" / job_id).glob("input.*")) == []
+
+    deleted = client.delete(data["delete_url"])
+    assert deleted.status_code == 200
+    assert deleted.json() == {"deleted": True, "job_id": job_id}
+    assert client.get(data["playlist_url"]).status_code == 404
+    assert not (tmp_path / "hls").exists()
+
+
+def test_hls_ladder_generates_only_selected_profiles(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    encoded_profiles = []
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "video"}]},
+    )
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        encoded_profiles.append(output_path.parent.name)
+        output_path.write_text(
+            "#EXTM3U\n#EXTINF:4.0,\nsegment_000.ts\n#EXT-X-ENDLIST\n"
+        )
+        (output_path.parent / "segment_000.ts").write_bytes(b"segment")
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/ladder/hls?profiles=720p&profiles=360p",
+        files={"video": ("source.mp4", b"video", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert encoded_profiles == ["720p", "360p"]
+    assert [profile["name"] for profile in response.json()["manifest"]["profiles"]] == [
+        "720p",
+        "360p",
+    ]
+    master = client.get(response.json()["playlist_url"]).text
+    assert "720p/index.m3u8" in master
+    assert "360p/index.m3u8" in master
+    assert "1080p/index.m3u8" not in master
+    assert client.delete(response.json()["delete_url"]).status_code == 200
+    assert not (tmp_path / "hls").exists()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "?profiles=2160p",
+        "?profiles=720p&profiles=720p",
+        "?profiles=1080p&profiles=720p&profiles=480p&profiles=360p&profiles=720p",
+    ],
+)
+def test_hls_ladder_rejects_invalid_profiles(client, tmp_path, query):
+    response = client.post(
+        f"/video/ladder/hls{query}",
+        files={"video": ("source.mp4", b"video", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hls_ladder_rejects_empty_or_non_video_upload(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    empty_response = client.post(
+        "/video/ladder/hls",
+        files={"video": ("empty.mp4", b"", "video/mp4")},
+    )
+    assert empty_response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "audio"}]},
+    )
+    audio_response = client.post(
+        "/video/ladder/hls",
+        files={"video": ("audio.mp4", b"audio", "video/mp4")},
+    )
+    assert audio_response.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hls_ladder_cleans_up_after_worker_failure(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "video"}]},
+    )
+    monkeypatch.setattr(
+        main,
+        "run_ffmpeg_job",
+        lambda input_path, output_path, args: (_ for _ in ()).throw(
+            main.HTTPException(status_code=502, detail="worker unavailable")
+        ),
+    )
+
+    response = client.post(
+        "/video/ladder/hls?profiles=360p",
+        files={"video": ("source.mp4", b"video", "video/mp4")},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "worker unavailable"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hls_ladder_rejects_missing_segments_and_cleans_up(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "video"}]},
+    )
+    monkeypatch.setattr(
+        main,
+        "run_ffmpeg_job",
+        lambda input_path, output_path, args: output_path.write_text(
+            "#EXTM3U\n#EXTINF:4.0,\nsegment_000.ts\n#EXT-X-ENDLIST\n"
+        ),
+    )
+
+    response = client.post(
+        "/video/ladder/hls?profiles=360p",
+        files={"video": ("source.mp4", b"video", "video/mp4")},
+    )
+
+    assert response.status_code == 500
+    assert "segments for 360p are incomplete" in response.json()["detail"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_hls_routes_reject_invalid_or_missing_package(client, tmp_path):
+    assert client.get("/player/not-a-uuid").status_code == 404
+    assert client.get("/hls/not-a-uuid/master.m3u8").status_code == 404
+    assert client.get(f"/hls/{'a' * 32}/input.mp4").status_code == 404
+    assert client.delete("/video/ladder/hls/not-a-uuid").status_code == 404
+    assert client.delete(f"/video/ladder/hls/{'a' * 32}").status_code == 404
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("ratio", "pixel_format"),
     [

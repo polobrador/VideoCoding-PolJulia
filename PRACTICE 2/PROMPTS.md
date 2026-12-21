@@ -59,3 +59,14 @@ Benchmarked the first 20 seconds of `BigBuckBunny_320x180.mp4` with VP8, VP9, H.
 ## Answer 6
 
 Implemented and tested the encoding-ladder endpoint, including profile handling, input validation, ZIP output and cleanup. The focused ladder tests passed, and the relevant full Practice 2 test suite passed.
+
+## Prompt 7
+
+> for the next task i need the following:
+> Package your ladder as HLS or DASH (master playlist / MPD)
+> Play it in a web player and show the quality switching between renditions
+> Deliver: a video or GIF of the player switching quality
+
+## Answer 7
+
+Added HLS packaging with master and rendition playlists, served segments, a web player with manual and adaptive quality selection, and package deletion. Added API coverage and usage instructions in `HLS.md`. All 137 Practice 2 tests passed (2 skipped). No video/GIF was captured: Safari and screen capture are available, but the Docker daemon was unavailable, so no real HLS stream could be played for recording.

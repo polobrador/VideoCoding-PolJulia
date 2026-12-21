@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -11,7 +12,7 @@ from typing import Literal
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from pathlib import Path
 from starlette.background import BackgroundTask
@@ -66,6 +67,86 @@ VIDEO_LADDER_PROFILES = {
     "480p": {"height": 480, "bitrate_kbps": 1400},
     "360p": {"height": 360, "bitrate_kbps": 800},
 }
+HLS_SEGMENT_DURATION_SECONDS = 4
+HLS_AUDIO_BITRATE_KBPS = 128
+
+
+def select_video_ladder_profiles(profiles: list[str] | None) -> list[str]:
+    selected_profiles = profiles or list(VIDEO_LADDER_PROFILES)
+    if (
+        len(selected_profiles) > len(VIDEO_LADDER_PROFILES)
+        or len(set(selected_profiles)) != len(selected_profiles)
+        or any(profile not in VIDEO_LADDER_PROFILES for profile in selected_profiles)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Profiles must be unique values from 1080p, 720p, 480p, and 360p",
+        )
+    return selected_profiles
+
+
+def ladder_video_encode_args(profile_settings: dict) -> list[str]:
+    bitrate = profile_settings["bitrate_kbps"]
+    scale_filter = (
+        f"scale=w='min(iw,1920)':h='min(ih,{profile_settings['height']})'"
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2"
+    )
+    return [
+        "-vf",
+        scale_filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-b:v",
+        f"{bitrate}k",
+        "-maxrate",
+        f"{bitrate}k",
+        "-bufsize",
+        f"{bitrate * 2}k",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+
+def ladder_output_dimensions(
+    video_stream: dict, max_height: int
+) -> tuple[int, int] | None:
+    width = _as_int(video_stream.get("width"))
+    height = _as_int(video_stream.get("height"))
+    if not width or not height or width < 1 or height < 1:
+        return None
+
+    scale = min(1920 / width, max_height / height, 1)
+    return (max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2))
+
+
+def hls_master_playlist(profiles: list[dict]) -> str:
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
+    for profile in profiles:
+        stream_info = [
+            f"BANDWIDTH={profile['bandwidth_bps']}",
+            f"AVERAGE-BANDWIDTH={profile['average_bandwidth_bps']}",
+            f'NAME="{profile["name"]}"',
+        ]
+        if profile.get("width") and profile.get("height"):
+            stream_info.append(f"RESOLUTION={profile['width']}x{profile['height']}")
+        lines.extend(
+            [
+                f"#EXT-X-STREAM-INF:{','.join(stream_info)}",
+                f"{profile['name']}/index.m3u8",
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def remove_hls_package(job_dir: Path, hls_root: Path) -> None:
+    shutil.rmtree(job_dir)
+    try:
+        hls_root.rmdir()
+    except OSError:
+        pass
+
 
 def run_ffmpeg_job(
     input_path: Path,
@@ -472,16 +553,7 @@ def create_video_ladder(
     ),
 ):
     """Create a bitrate ladder and return its MP4 renditions in a ZIP archive."""
-    selected_profiles = profiles or list(VIDEO_LADDER_PROFILES)
-    if (
-        len(selected_profiles) > len(VIDEO_LADDER_PROFILES)
-        or len(set(selected_profiles)) != len(selected_profiles)
-        or any(profile not in VIDEO_LADDER_PROFILES for profile in selected_profiles)
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail="Profiles must be unique values from 1080p, 720p, 480p, and 360p",
-        )
+    selected_profiles = select_video_ladder_profiles(profiles)
 
     SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
     job_dir = Path(tempfile.mkdtemp(prefix="video-ladder-", dir=SHARED_DATA_DIR))
@@ -514,10 +586,6 @@ def create_video_ladder(
             profile_settings = VIDEO_LADDER_PROFILES[profile]
             bitrate = profile_settings["bitrate_kbps"]
             output_path = job_dir / f"{profile}_{bitrate}k.mp4"
-            scale_filter = (
-                f"scale=w='min(iw,1920)':h='min(ih,{profile_settings['height']})'"
-                ":force_original_aspect_ratio=decrease:force_divisible_by=2"
-            )
             run_ffmpeg_job(
                 input_path,
                 output_path,
@@ -526,20 +594,7 @@ def create_video_ladder(
                     "0:v:0",
                     "-map",
                     "0:a?",
-                    "-vf",
-                    scale_filter,
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "medium",
-                    "-b:v",
-                    f"{bitrate}k",
-                    "-maxrate",
-                    f"{bitrate}k",
-                    "-bufsize",
-                    f"{bitrate * 2}k",
-                    "-pix_fmt",
-                    "yuv420p",
+                    *ladder_video_encode_args(profile_settings),
                     "-c:a",
                     "aac",
                     "-b:a",
@@ -584,6 +639,299 @@ def create_video_ladder(
     finally:
         if not response_ready:
             shutil.rmtree(job_dir)
+
+
+@app.post("/video/ladder/hls")
+def create_hls_video_ladder(
+    video: UploadFile = File(...),
+    profiles: list[str] | None = Query(
+        default=None,
+        description="Profiles to generate; repeat the parameter to select multiple",
+    ),
+):
+    """Package the selected H.264 ladder as playable HLS and return player URLs."""
+    selected_profiles = select_video_ladder_profiles(profiles)
+    hls_root = SHARED_DATA_DIR / "hls"
+    hls_root.mkdir(parents=True, exist_ok=True)
+    job_id = uuid.uuid4().hex
+    job_dir = hls_root / job_id
+    job_dir.mkdir()
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    response_ready = False
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        metadata = run_ffprobe_job(input_path)
+        video_stream = next(
+            (
+                stream
+                for stream in metadata.get("streams", [])
+                if stream.get("codec_type") == "video"
+            ),
+            None,
+        )
+        if video_stream is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Uploaded file contains no video stream",
+            )
+
+        has_audio = any(
+            stream.get("codec_type") == "audio"
+            for stream in metadata.get("streams", [])
+        )
+        audio_bitrate = HLS_AUDIO_BITRATE_KBPS if has_audio else 0
+        fps = _as_fps(video_stream.get("avg_frame_rate")) or 30.0
+        keyframe_interval = max(
+            1, round(fps * HLS_SEGMENT_DURATION_SECONDS)
+        )
+        profile_manifest = []
+        for profile in selected_profiles:
+            settings = VIDEO_LADDER_PROFILES[profile]
+            profile_dir = job_dir / profile
+            profile_dir.mkdir()
+            playlist_path = profile_dir / "index.m3u8"
+            bitrate = settings["bitrate_kbps"]
+            run_ffmpeg_job(
+                input_path,
+                playlist_path,
+                [
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a?",
+                    *ladder_video_encode_args(settings),
+                    "-g",
+                    str(keyframe_interval),
+                    "-keyint_min",
+                    str(keyframe_interval),
+                    "-sc_threshold",
+                    "0",
+                    "-force_key_frames",
+                    f"expr:gte(t,n_forced*{HLS_SEGMENT_DURATION_SECONDS})",
+                    *(
+                        [
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            f"{HLS_AUDIO_BITRATE_KBPS}k",
+                        ]
+                        if has_audio
+                        else []
+                    ),
+                    "-f",
+                    "hls",
+                    "-hls_time",
+                    str(HLS_SEGMENT_DURATION_SECONDS),
+                    "-hls_playlist_type",
+                    "vod",
+                    "-hls_flags",
+                    "independent_segments",
+                    "-hls_segment_filename",
+                    str(profile_dir / "segment_%03d.ts"),
+                ],
+            )
+            if not playlist_path.is_file():
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"FFmpeg HLS playlist for {profile} not found",
+                )
+            segment_names = [
+                line.strip()
+                for line in playlist_path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.startswith("#")
+            ]
+            if not segment_names or any(
+                not re.fullmatch(r"segment_[0-9]{3,}\.ts", name)
+                or not (profile_dir / name).is_file()
+                for name in segment_names
+            ):
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"FFmpeg HLS segments for {profile} are incomplete",
+                )
+
+            dimensions = ladder_output_dimensions(video_stream, settings["height"])
+            profile_data = {
+                "name": profile,
+                "max_height": settings["height"],
+                "video_bitrate_kbps": bitrate,
+                "audio_bitrate_kbps": audio_bitrate,
+                "average_bandwidth_bps": (bitrate + audio_bitrate) * 1000,
+                "bandwidth_bps": (bitrate + audio_bitrate) * 1100,
+                "playlist": f"/hls/{job_id}/{profile}/index.m3u8",
+            }
+            if dimensions:
+                profile_data["width"], profile_data["height"] = dimensions
+            profile_manifest.append(profile_data)
+
+        playlist_path = job_dir / "master.m3u8"
+        playlist_path.write_text(
+            hls_master_playlist(profile_manifest),
+            encoding="utf-8",
+        )
+        manifest = {
+            "format": "HLS",
+            "video_codec": "h264",
+            "audio_codec": "aac" if has_audio else None,
+            "segment_duration_seconds": HLS_SEGMENT_DURATION_SECONDS,
+            "profiles": profile_manifest,
+        }
+        (job_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2),
+            encoding="utf-8",
+        )
+        input_path.unlink()
+
+        response_ready = True
+        return {
+            "job_id": job_id,
+            "player_url": f"/player/{job_id}",
+            "playlist_url": f"/hls/{job_id}/master.m3u8",
+            "manifest_url": f"/hls/{job_id}/manifest.json",
+            "delete_url": f"/video/ladder/hls/{job_id}",
+            "manifest": manifest,
+        }
+    finally:
+        if not response_ready:
+            remove_hls_package(job_dir, hls_root)
+
+
+@app.get("/player/{job_id}", response_class=HTMLResponse)
+def hls_player(job_id: str):
+    try:
+        normalized_id = uuid.UUID(hex=job_id).hex
+    except ValueError:
+        raise HTTPException(status_code=404, detail="HLS package not found")
+    if normalized_id != job_id:
+        raise HTTPException(status_code=404, detail="HLS package not found")
+
+    job_dir = (SHARED_DATA_DIR / "hls" / normalized_id).resolve()
+    hls_root = (SHARED_DATA_DIR / "hls").resolve()
+    playlist_path = job_dir / "master.m3u8"
+    if hls_root not in job_dir.parents or not playlist_path.is_file():
+        raise HTTPException(status_code=404, detail="HLS package not found")
+
+    playlist_url = f"/hls/{normalized_id}/master.m3u8"
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HLS quality-switching player</title>
+  <style>
+    body {{ margin: 2rem auto; padding: 0 1rem; max-width: 900px; background: #111827; color: #f9fafb; font: 16px system-ui, sans-serif; }}
+    video {{ width: 100%; background: #000; }}
+    label {{ display: inline-flex; gap: .5rem; align-items: center; margin: 1rem 1rem 0 0; }}
+    select {{ padding: .45rem; }}
+    #status {{ color: #a7f3d0; }}
+  </style>
+</head>
+<body>
+  <h1>HLS quality-switching player</h1>
+  <video id="video" controls playsinline></video>
+  <label for="quality">Quality</label>
+  <select id="quality" aria-label="Video quality"><option value="-1">Auto (adaptive)</option></select>
+  <p id="status" role="status">Loading stream…</p>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+  <script>
+    const playlistUrl = {json.dumps(playlist_url)};
+    const video = document.getElementById("video");
+    const quality = document.getElementById("quality");
+    const status = document.getElementById("status");
+    if (window.Hls && Hls.isSupported()) {{
+      const hls = new Hls();
+      hls.loadSource(playlistUrl);
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {{
+        data.levels.forEach((level, index) => {{
+          const option = document.createElement("option");
+          option.value = String(index);
+          option.textContent = level.name || `${{level.height}}p`;
+          quality.appendChild(option);
+        }});
+        status.textContent = "Ready — choose a rendition or leave Auto enabled.";
+      }});
+      quality.addEventListener("change", () => {{
+        hls.currentLevel = Number(quality.value);
+        status.textContent = quality.value === "-1"
+          ? "Adaptive quality selected."
+          : `Switching to ${{quality.selectedOptions[0].textContent}}…`;
+      }});
+      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {{
+        const level = hls.levels[data.level];
+        status.textContent = `Playing ${{level.name || `${{level.height}}p`}}`;
+      }});
+      hls.on(Hls.Events.ERROR, (_event, data) => {{
+        if (data.fatal) status.textContent = `Playback error: ${{data.type}}`;
+      }});
+    }} else if (video.canPlayType("application/vnd.apple.mpegurl")) {{
+      video.src = playlistUrl;
+      status.textContent = "Native HLS playback is available; manual rendition selection requires hls.js.";
+    }} else {{
+      status.textContent = "This browser cannot play HLS. Use a current browser with hls.js support.";
+    }}
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(page)
+
+
+@app.get("/hls/{job_id}/{asset_path:path}")
+def hls_asset(job_id: str, asset_path: str):
+    try:
+        normalized_id = uuid.UUID(hex=job_id).hex
+    except ValueError:
+        raise HTTPException(status_code=404, detail="HLS asset not found")
+    if normalized_id != job_id:
+        raise HTTPException(status_code=404, detail="HLS asset not found")
+
+    is_master = asset_path == "master.m3u8"
+    is_manifest = asset_path == "manifest.json"
+    is_profile_playlist = re.fullmatch(
+        r"(?:1080p|720p|480p|360p)/index\.m3u8", asset_path
+    )
+    is_segment = re.fullmatch(
+        r"(?:1080p|720p|480p|360p)/segment_[0-9]{3,}\.ts", asset_path
+    )
+    if not (is_master or is_manifest or is_profile_playlist or is_segment):
+        raise HTTPException(status_code=404, detail="HLS asset not found")
+
+    hls_root = (SHARED_DATA_DIR / "hls").resolve()
+    asset_path_on_disk = (hls_root / normalized_id / asset_path).resolve()
+    if hls_root not in asset_path_on_disk.parents or not asset_path_on_disk.is_file():
+        raise HTTPException(status_code=404, detail="HLS asset not found")
+    if asset_path_on_disk.suffix == ".m3u8":
+        media_type = "application/vnd.apple.mpegurl"
+    elif asset_path_on_disk.suffix == ".json":
+        media_type = "application/json"
+    else:
+        media_type = "video/mp2t"
+    return FileResponse(asset_path_on_disk, media_type=media_type)
+
+
+@app.delete("/video/ladder/hls/{job_id}")
+def delete_hls_video_ladder(job_id: str):
+    try:
+        normalized_id = uuid.UUID(hex=job_id).hex
+    except ValueError:
+        raise HTTPException(status_code=404, detail="HLS package not found")
+    if normalized_id != job_id:
+        raise HTTPException(status_code=404, detail="HLS package not found")
+
+    hls_root = (SHARED_DATA_DIR / "hls").resolve()
+    job_dir = (hls_root / normalized_id).resolve()
+    if hls_root not in job_dir.parents or not (job_dir / "master.m3u8").is_file():
+        raise HTTPException(status_code=404, detail="HLS package not found")
+    remove_hls_package(job_dir, hls_root)
+    return {"deleted": True, "job_id": normalized_id}
 
 
 @app.post("/video/yuv-histogram")
