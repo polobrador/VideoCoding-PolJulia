@@ -226,6 +226,8 @@ def test_video_chroma_endpoint_uses_ffmpeg_worker(
         assert input_path.read_bytes() == b"big-buck-bunny-video"
         assert input_path.suffix == ".mp4"
         assert args == [
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -273,6 +275,291 @@ def test_video_chroma_rejects_empty_video(client, monkeypatch, tmp_path):
     )
 
     assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_probe_returns_ffprobe_metadata(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    ffprobe_data = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "profile": "Main",
+                "level": 31,
+                "bit_rate": "2899000",
+                "avg_frame_rate": "24/1",
+                "pix_fmt": "yuv420p",
+                "duration": "596.46",
+                "width": 853,
+                "height": 480,
+            },
+            {
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "profile": "LC",
+                "bit_rate": "437000",
+                "sample_rate": "48000",
+                "channels": 6,
+                "channel_layout": "5.1",
+            },
+        ],
+        "format": {
+            "format_name": "mov,mp4",
+            "duration": "596.46",
+            "size": "248881234",
+            "bit_rate": "3342000",
+        },
+    }
+
+    def fake_run_ffprobe_job(input_path):
+        assert input_path.read_bytes() == b"big-buck-bunny-video"
+        assert input_path.suffix == ".mov"
+        return ffprobe_data
+
+    monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
+    response = client.post(
+        "/video/probe",
+        files={"video": ("big_buck_bunny.mov", b"big-buck-bunny-video", "video/quicktime")},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "video": {
+            "codec": "h264",
+            "profile": "Main",
+            "level": 31,
+            "bitrate_bps": 2899000,
+            "fps": 24.0,
+            "pixel_format": "yuv420p",
+            "duration_seconds": 596.46,
+            "width": 853,
+            "height": 480,
+        },
+        "audio": [
+            {
+                "codec": "aac",
+                "profile": "LC",
+                "bitrate_bps": 437000,
+                "sample_rate_hz": 48000,
+                "channels": 6,
+                "channel_layout": "5.1",
+            }
+        ],
+        "container": {
+            "format": "mov,mp4",
+            "duration_seconds": 596.46,
+            "size_bytes": 248881234,
+            "bitrate_bps": 3342000,
+        },
+    }
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_probe_rejects_upload_without_video_stream(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "audio"}], "format": {}},
+    )
+
+    response = client.post(
+        "/video/probe",
+        files={"video": ("audio-only.mp4", b"audio-file", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_probe_rejects_empty_upload(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    response = client.post(
+        "/video/probe",
+        files={"video": ("empty.mp4", b"", "video/mp4")},
+    )
+
+    assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_tracks_returns_count_and_codec_for_every_track(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    ffprobe_data = {
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+            {"index": 2, "codec_type": "audio", "codec_name": "mp3"},
+            {"index": 3, "codec_type": "audio", "codec_name": "ac3"},
+            {
+                "index": 4,
+                "codec_type": "data",
+                "codec_name": None,
+                "codec_tag_string": "tmcd",
+            },
+        ],
+        "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
+    }
+
+    def fake_run_ffprobe_job(input_path):
+        assert input_path.read_bytes() == b"multitrack-video"
+        assert input_path.suffix == ".mp4"
+        return ffprobe_data
+
+    monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
+    response = client.post(
+        "/video/tracks",
+        files={"video": ("multitrack.mp4", b"multitrack-video", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "track_count": 5,
+        "tracks": [
+            {"index": 0, "type": "video", "codec": "h264"},
+            {"index": 1, "type": "audio", "codec": "aac"},
+            {"index": 2, "type": "audio", "codec": "mp3"},
+            {"index": 3, "type": "audio", "codec": "ac3"},
+            {"index": 4, "type": "data", "codec": "tmcd"},
+        ],
+        "container": "mov,mp4,m4a,3gp,3g2,mj2",
+    }
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_tracks_rejects_empty_upload(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    response = client.post(
+        "/video/tracks",
+        files={"video": ("empty.mp4", b"", "video/mp4")},
+    )
+
+    assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_multitrack_endpoint_creates_and_validates_four_stream_output(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    probe_calls = []
+    source_metadata = {
+        "streams": [
+            {"codec_type": "video", "duration": "30"},
+            {"codec_type": "audio"},
+        ],
+        "format": {"duration": "30"},
+    }
+    output_metadata = {
+        "streams": [
+            {"codec_type": "video", "codec_name": "h264"},
+            {"codec_type": "audio", "codec_name": "ac3"},
+            {"codec_type": "audio", "codec_name": "mp3"},
+            {"codec_type": "audio", "codec_name": "aac"},
+        ]
+    }
+
+    def fake_run_ffprobe_job(input_path):
+        probe_calls.append(input_path)
+        if input_path.name == "input.mp4":
+            assert input_path.read_bytes() == b"big-buck-bunny-video"
+            return source_metadata
+        assert input_path.name == "multitrack.mp4"
+        return output_metadata
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        assert input_path.is_file()
+        assert args == [
+            "-t",
+            "20",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-map",
+            "0:a:0",
+            "-map",
+            "0:a:0",
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a:0",
+            "aac",
+            "-ac:a:0",
+            "1",
+            "-b:a:0",
+            "96k",
+            "-c:a:1",
+            "libmp3lame",
+            "-ac:a:1",
+            "2",
+            "-b:a:1",
+            "64k",
+            "-c:a:2",
+            "ac3",
+            "-b:a:2",
+            "192k",
+            "-map_chapters",
+            "-1",
+            "-write_tmcd",
+            "0",
+            "-movflags",
+            "+faststart",
+        ]
+        output_path.write_bytes(b"multitrack-video")
+
+    monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/multitrack",
+        files={"video": ("big-buck-bunny.mp4", b"big-buck-bunny-video", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.content == b"multitrack-video"
+    assert len(probe_calls) == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_multitrack_endpoint_rejects_output_with_extra_data_stream(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    probe_calls = iter(
+        [
+            {"streams": [{"codec_type": "video"}, {"codec_type": "audio"}], "format": {"duration": "30"}},
+            {
+                "streams": [
+                    {"codec_type": "video", "codec_name": "h264"},
+                    {"codec_type": "audio", "codec_name": "aac"},
+                    {"codec_type": "audio", "codec_name": "mp3"},
+                    {"codec_type": "audio", "codec_name": "ac3"},
+                    {"codec_type": "data"},
+                ]
+            },
+        ]
+    )
+    monkeypatch.setattr(main, "run_ffprobe_job", lambda input_path: next(probe_calls))
+    monkeypatch.setattr(
+        main,
+        "run_ffmpeg_job",
+        lambda input_path, output_path, args: output_path.write_bytes(b"incomplete-video"),
+    )
+
+    response = client.post(
+        "/video/multitrack",
+        files={"video": ("big-buck-bunny.mp4", b"big-buck-bunny-video", "video/mp4")},
+    )
+
+    assert response.status_code == 500
+    assert '"type": "data"' in response.json()["detail"]
     assert list(tmp_path.iterdir()) == []
 
 

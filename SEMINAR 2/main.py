@@ -4,6 +4,8 @@ import shutil
 import tempfile
 import uuid
 import urllib.request
+from collections import Counter
+from fractions import Fraction
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
@@ -46,7 +48,7 @@ def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=65) as resp:
+        with urllib.request.urlopen(req, timeout=610) as resp:
             result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
@@ -60,6 +62,61 @@ def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict
             detail=f"FFmpeg failed: {result.get('stderr', 'unknown error')}",
         )
     return result
+
+
+def run_ffprobe_job(input_path: Path) -> dict:
+    payload = {"input_path": str(input_path)}
+    req = urllib.request.Request(
+        f"{FFMPEG_SERVICE_URL}/probe",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=65) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise HTTPException(status_code=502, detail=f"FFprobe worker error: {detail}")
+    except urllib.error.URLError as exc:
+        raise HTTPException(status_code=503, detail=f"Cannot reach FFmpeg container: {exc.reason}")
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail=f"Invalid FFprobe worker response: {exc}")
+
+    if result.get("returncode") != 0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"FFprobe could not read the uploaded video: {result.get('stderr', 'unknown error')}",
+        )
+
+    metadata = result.get("metadata")
+    if not isinstance(metadata, dict):
+        raise HTTPException(status_code=502, detail="FFprobe worker returned invalid metadata")
+    return metadata
+
+
+def _as_int(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_fps(value) -> float | None:
+    if not value or value == "N/A":
+        return None
+    try:
+        return float(Fraction(value))
+    except (ValueError, ZeroDivisionError):
+        return None
+
 
 class RGB(BaseModel):
     r: int = Field(ge=0, le=255)
@@ -239,6 +296,8 @@ def video_chroma_subsampling(
             input_path,
             output_path,
             [
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -258,6 +317,238 @@ def video_chroma_subsampling(
             output_path,
             media_type="video/mp4",
             filename=f"big_buck_bunny_chroma_{ratio.replace(':', '_')}.mp4",
+            background=BackgroundTask(shutil.rmtree, job_dir),
+        )
+        response_ready = True
+        return response
+    finally:
+        if not response_ready:
+            shutil.rmtree(job_dir)
+
+
+@app.post("/video/info")
+def probe_video(video: UploadFile = File(...)):
+    video_bytes = video.file.read()
+    if not video_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-probe-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    try:
+        input_path.write_bytes(video_bytes)
+        metadata = run_ffprobe_job(input_path)
+        streams = metadata.get("streams", [])
+        video_stream = next(
+            (stream for stream in streams if stream.get("codec_type") == "video"),
+            None,
+        )
+        if video_stream is None:
+            raise HTTPException(status_code=422, detail="Uploaded file contains no video stream")
+
+        format_info = metadata.get("format", {})
+        audio_streams = [
+            {
+                "codec": stream.get("codec_name"),
+                "profile": stream.get("profile"),
+                "bitrate_bps": _as_int(stream.get("bit_rate")),
+                "sample_rate_hz": _as_int(stream.get("sample_rate")),
+                "channels": stream.get("channels"),
+                "channel_layout": stream.get("channel_layout"),
+            }
+            for stream in streams
+            if stream.get("codec_type") == "audio"
+        ]
+        return {
+            "video": {
+                "codec": video_stream.get("codec_name"),
+                "profile": video_stream.get("profile"),
+                "level": video_stream.get("level"),
+                "bitrate_bps": _as_int(video_stream.get("bit_rate")),
+                "fps": _as_fps(video_stream.get("avg_frame_rate")),
+                "pixel_format": video_stream.get("pix_fmt"),
+                "duration_seconds": _as_float(
+                    video_stream.get("duration") or format_info.get("duration")
+                ),
+                "width": video_stream.get("width"),
+                "height": video_stream.get("height"),
+            },
+            "audio": audio_streams,
+            "container": {
+                "format": format_info.get("format_name"),
+                "duration_seconds": _as_float(format_info.get("duration")),
+                "size_bytes": _as_int(format_info.get("size")),
+                "bitrate_bps": _as_int(format_info.get("bit_rate")),
+            },
+        }
+    finally:
+        shutil.rmtree(job_dir)
+
+
+@app.post("/video/track-counter")
+def video_tracks(video: UploadFile = File(...)):
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-tracks-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        metadata = run_ffprobe_job(input_path)
+        streams = metadata.get("streams", [])
+        if not streams:
+            raise HTTPException(status_code=422, detail="No tracks found in uploaded video")
+
+        tracks = [
+            {
+                "index": stream.get("index"),
+                "type": stream.get("codec_type") or "unknown",
+                "codec": (
+                    stream.get("codec_name")
+                    or stream.get("codec_tag_string")
+                    or "unknown"
+                ),
+            }
+            for stream in streams
+        ]
+        return {
+            "track_count": len(tracks),
+            "tracks": tracks,
+            "container": metadata.get("format", {}).get("format_name"),
+        }
+    finally:
+        shutil.rmtree(job_dir)
+
+
+@app.post("/video/multitrack")
+def create_multitrack_video(video: UploadFile = File(...)):
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-multitrack-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    output_path = job_dir / "multitrack.mp4"
+    response_ready = False
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        source_metadata = run_ffprobe_job(input_path)
+        source_streams = source_metadata.get("streams", [])
+        source_video = next(
+            (stream for stream in source_streams if stream.get("codec_type") == "video"),
+            None,
+        )
+        if source_video is None:
+            raise HTTPException(status_code=422, detail="Uploaded file contains no video stream")
+        if not any(stream.get("codec_type") == "audio" for stream in source_streams):
+            raise HTTPException(status_code=422, detail="Uploaded video contains no audio stream")
+
+        source_duration = _as_float(
+            source_video.get("duration")
+            or source_metadata.get("format", {}).get("duration")
+        )
+        if source_duration is None or source_duration < 20:
+            raise HTTPException(
+                status_code=422,
+                detail="Uploaded video must be at least 20 seconds long",
+            )
+
+        run_ffmpeg_job(
+            input_path,
+            output_path,
+            [
+                "-t",
+                "20",
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-map",
+                "0:a:0",
+                "-map",
+                "0:a:0",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a:0",
+                "aac",
+                "-ac:a:0",
+                "1",
+                "-b:a:0",
+                "96k",
+                "-c:a:1",
+                "libmp3lame",
+                "-ac:a:1",
+                "2",
+                "-b:a:1",
+                "64k",
+                "-c:a:2",
+                "ac3",
+                "-b:a:2",
+                "192k",
+                "-map_chapters",
+                "-1",
+                "-write_tmcd",
+                "0",
+                "-movflags",
+                "+faststart",
+            ],
+        )
+        if not output_path.is_file():
+            raise HTTPException(status_code=500, detail="FFmpeg output video not found")
+
+        output_metadata = run_ffprobe_job(output_path)
+        output_streams = output_metadata.get("streams", [])
+        stream_types = [stream.get("codec_type") for stream in output_streams]
+        audio_codecs = [
+            stream.get("codec_name")
+            for stream in output_streams
+            if stream.get("codec_type") == "audio"
+        ]
+        stream_summary = [
+            {
+                "type": stream.get("codec_type"),
+                "codec": stream.get("codec_name"),
+                "channels": stream.get("channels"),
+            }
+            for stream in output_streams
+        ]
+        if (
+            len(output_streams) != 4
+            or stream_types.count("video") != 1
+            or stream_types.count("audio") != 3
+            or Counter(audio_codecs) != Counter({"aac": 1, "mp3": 1, "ac3": 1})
+        ):
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "FFprobe validation failed: expected one video stream and one each of "
+                    f"AAC, MP3, and AC3 audio streams; found {json.dumps(stream_summary)}"
+                ),
+            )
+
+        response = FileResponse(
+            output_path,
+            media_type="video/mp4",
+            filename="big_buck_bunny_20s_multitrack.mp4",
             background=BackgroundTask(shutil.rmtree, job_dir),
         )
         response_ready = True
