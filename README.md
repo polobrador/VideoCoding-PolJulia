@@ -86,3 +86,16 @@ Press `Ctrl+C` in the terminal running Compose, or run this from `PRACTICE 1`:
 ```powershell
 docker compose down
 ```
+
+## Practice 2: Codec Wars and the Monster API
+
+Practice 2 is a standalone copy of the Seminar 2 FastAPI project, with its API, FFmpeg worker, Docker configuration, dependencies, tests, and seminar materials. It provides the starting point for the Practice 2 transcoding exercises; see the assignment PDF in `PRACTICE 2/`.
+
+From the repository root, build and start both containers:
+
+```bash
+cd "PRACTICE 2"
+docker compose up --build
+```
+
+Keep the terminal running and open [http://localhost:8000/docs](http://localhost:8000/docs) to use the API. Stop it with `Ctrl+C`, then run `docker compose down` from the `PRACTICE 2` folder.

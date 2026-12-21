@@ -1,0 +1,42 @@
+# Python bytecode, environments, and caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Test and build artifacts
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local runtime output
+output/
+*.log
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Documentation is not needed inside the runtime image
+AI_CONTEXT.md
+AI_REVIEW.md
+architecture.md
+
+# Repository metadata
+.git/

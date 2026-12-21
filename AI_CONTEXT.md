@@ -9,11 +9,15 @@ This repository contains practical exercises and seminar work related to video a
 The repository currently contains:
 
 - `PRACTICE 1/` — Image and video coding API.
+- `PRACTICE 2/` — Standalone copy of the Seminar 2 API used as the base for the Codec Wars and Monster API exercises.
 - `SEMINAR 1/` — Seminar-related work.
+- `SEMINAR 2/` — Video coding API and FFmpeg worker.
 - `README.md` — Repository-level documentation.
 - `.gitignore` — Ignores generated image assets under `images/`.
 
 The first practice implements a FastAPI application for experimenting with image processing, color conversion, JPEG encoding, and compression comparisons.
+
+Practice 2's assignment says to continue building on the Seminar 2 project. `PRACTICE 2/` contains its own copy of the API, FFmpeg worker, Docker setup, dependencies, and tests, so it can be run separately without changing `SEMINAR 2/`. The assignment extends this video API with transcoding, codec comparisons, an encoding ladder, and streaming.
 
 **Important:** Treat each practice and seminar directory as a potentially independent project. Inspect its own dependencies, Docker configuration, and entry points before making changes.
 
@@ -199,6 +203,15 @@ http://localhost:8000/docs
 
 The Compose terminal should remain running while making API requests.
 
+Practice 2 can be started independently from the repository root:
+
+```bash
+cd "PRACTICE 2"
+docker compose up --build
+```
+
+Its API docs are also available at `http://localhost:8000/docs`.
+
 The documented examples use Windows PowerShell and `curl.exe`.
 
 ## 7. Testing
@@ -328,3 +341,99 @@ The following details should be verified against source code before being treate
 - Seminar 1 architecture and testing strategy.
 
 **AI agents should prefer inspecting the implementation over assuming undocumented behavior.**
+
+## 11. Practice 2 — Codec Wars and the Monster API
+
+### Project scope and source of truth
+
+Practice 2 continues the video API developed in Seminar 2. Its assignment is `PRACTICE 2/04 - P2 - Codec Wars & the Monster API (2026).pptx.pdf`. The working application is the standalone copy in `PRACTICE 2/`; when the user says to work on Practice 2, do not edit `SEMINAR 2/` or `PRACTICE 1/`.
+
+This root-level `AI_CONTEXT.md` is the repository's shared agent context. Do not create another `AI_CONTEXT.md` in `PRACTICE 2/` or `SEMINAR 2/` unless explicitly requested. Keep Practice 2 prompts and implementation responses in `PRACTICE 2/PROMPTS.md`, and keep that log limited to Practice 2-related work.
+
+Read the relevant part of the assignment PDF before implementing an exercise. The assignment's deliverables and AI-use constraints are requirements, not suggestions.
+
+### Practice 2 application and architecture
+
+The starting application is a Python 3.12 FastAPI service plus a separate FFmpeg/FFprobe worker. Practice 2 currently includes the image and video routes inherited from Seminar 2:
+
+| Route | Purpose |
+|---|---|
+| `POST /color/rgb_to_yuv` | Convert RGB values to YUV |
+| `POST /image/resize` | Resize an uploaded image |
+| `POST /image/chroma` | Apply image chroma subsampling |
+| `POST /jpeg/encode` | Encode with the project's JPEG implementation |
+| `POST /battle` | Compare JPEG and JPEG 2000 compression |
+| `POST /video/resize` | Resize an uploaded video |
+| `POST /video/chroma` | Change a video's chroma subsampling |
+| `POST /video/yuv-histogram` | Generate a YUV histogram video |
+| `POST /video/GOP-explorer` | Report frame types, packet sizes, and timestamps |
+| `POST /video/info` | Return FFprobe metadata |
+| `POST /video/track-counter` | Report stream count, types, and codecs |
+| `POST /video/codec-visualization` | Visualize codec partitions and motion vectors |
+| `POST /video/multitrack` | Create and validate a multi-audio-track video |
+
+Confirm current routes and contracts in `PRACTICE 2/main.py`, `PRACTICE 2/ffmpeg.py`, and `PRACTICE 2/tests/`. Do not assume route names fully describe behavior.
+
+Docker Compose starts:
+
+- `api`: FastAPI on host port 8000.
+- `ffmpeg`: internal media worker at `http://ffmpeg:9000`.
+- `shared_data`: a volume mounted at `/data` in both containers for media jobs.
+
+The API must use the Compose hostname `ffmpeg` to reach the worker, not `localhost`. Keep uploaded filenames and client input out of filesystem paths and shell commands.
+
+### Assignment objectives and evidence
+
+The Practice 2 PDF specifies ten exercises:
+
+1. Improve the agent setup, then deliver the improved setup and first-task log.
+2. Add video conversion to VP8, VP9, H.265, and AV1; report what the agent implemented and what the student corrected.
+3. Encode 20 seconds of Big Buck Bunny with all four codecs at the same bitrate. Measure encoding time, file size, and quality using FFmpeg `libvmaf`; provide a table, chart, and analysis.
+4. Generate a multi-resolution encoding ladder with selected bitrates, reusing existing code and justifying choices.
+5. Package the ladder as HLS or DASH, demonstrate playback and quality switching, and capture the result.
+6. Deliver a working GUI for upload, codec or ladder selection, progress, and playback.
+7. Demonstrate an issue-to-agent-PR workflow and automated AI review, then document the student's merge decision.
+8. Compare before/after lines of code, test coverage, and complexity for an AI-assisted refactor.
+9. Create `PRACTICE 2/AI_EVALUATION.md` with concrete evidence of agent iterations, bugs, successes, and failures.
+10. Deliver a three-minute project video and a student-written reflection on AI use across the four practices.
+
+The student must write the Exercise 3 analysis and Exercise 10 reflection without AI. Do not draft, rewrite, or generate those pieces. AI may assist with implementation and technical measurement, but the student must verify and evaluate outcomes. Do not commit uploaded videos or other large media assets to GitHub.
+
+### Practice 2 development commands
+
+Run commands from `PRACTICE 2/` so Docker Compose uses the correct build context:
+
+```bash
+docker compose up --build
+```
+
+Open `http://localhost:8000/docs` to use the API. Stop the foreground Compose process with `Ctrl+C`, then run:
+
+```bash
+docker compose down
+```
+
+Run the API test suite in its container:
+
+```bash
+docker compose run --build --rm api pytest
+```
+
+Run a focused test while iterating:
+
+```bash
+docker compose run --build --rm api pytest tests/test_api.py -q
+```
+
+### Practice 2 implementation guidance
+
+- Inspect the relevant endpoint, worker behavior, tests, and exercise requirements before editing.
+- Preserve existing Seminar 2-derived contracts as new Practice 2 features are added.
+- Keep HTTP validation/orchestration in the API, media subprocess work in the worker, and reusable algorithms in `services/`.
+- Reuse existing helpers and compositions; avoid duplicating media pipelines.
+- Validate codec and encoding options against explicit allowlists and sensible bounds.
+- Invoke FFmpeg/FFprobe with argument lists, never through a shell; check exit codes and surface actionable errors.
+- Use server-generated paths, enforce the shared-volume boundary, and clean temporary files without swallowing failures.
+- Add focused tests for successful jobs, invalid inputs, worker failures, and output metadata. Verify media with FFprobe rather than trusting a successful HTTP status.
+- Record each Practice 2 user prompt faithfully and chronologically in `PRACTICE 2/PROMPTS.md`, followed by a concise account of the response. Do not add Seminar 1/2 or Practice 1 prompts to that log.
+- Report only measurements and tests actually performed; do not fabricate agent logs, review outcomes, benchmark results, or assignment evidence.

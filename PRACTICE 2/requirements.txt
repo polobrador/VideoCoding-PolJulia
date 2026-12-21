@@ -1,0 +1,12 @@
+fastapi
+uvicorn
+python-multipart
+pydantic
+numpy
+opencv-python-headless
+PyWavelets
+scipy
+scikit-image
+pytest
+pytest-cov
+httpx2
