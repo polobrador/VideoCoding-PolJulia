@@ -48,3 +48,27 @@ Made final stream validation independent of audio stream order and added the act
 
 Added `POST /video/tracks`, which uses FFprobe to return the total stream count and each stream's index, type, and codec in JSON. Data streams such as QuickTime timecode are included; their codec is reported from the codec tag when FFprobe has no codec name.
 
+## Prompt 7
+
+> Now, build another endpoint that accepts an MP4 and generates a new video visualizing actual codec macroblocks and motion vectors over each frame. Verify that the visualization uses genuine codec data (not just a grid or optical flow).
+
+## Answer 7
+
+Added `POST /video/codec-visualization`, using FFmpeg's `codecview` filter with decoder-exported motion vectors and block partitioning. The endpoint preflights the input with FFprobe and rejects videos that expose no genuine motion-vector side data.
+
+## Prompt 8
+
+> The motion vectors are working correctly, however, there is no macroblocks visualization. Modify the endpoint to clearly visualize both actual macroblock/block partition boundaries (like a grid) and codec motion vectors, using genuine data extracted from the video rather than manually drawing a grid or substituting optical flow.
+
+## Answer 8
+
+Updated `POST /video/codec-visualization` to draw block outlines from genuine decoder-exported motion-vector block dimensions and positions, alongside the corresponding vectors. The worker does not use a fixed grid or optical flow. All 110 Seminar 2 tests passed.
+
+## Prompt 9
+
+> Now, create an endpoint that outputs a video showing the YUV histogram using FFmpeg histogram filter.
+
+## Answer 9
+
+Added `POST /video/yuv-histogram`. It uses FFmpeg's `histogram` filter in parade mode to visualize the Y, U, and V component histograms over time and returns the result as an MP4.
+

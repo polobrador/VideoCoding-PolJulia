@@ -6,6 +6,7 @@ import uuid
 import urllib.request
 from collections import Counter
 from fractions import Fraction
+from typing import Literal
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
@@ -33,16 +34,24 @@ VIDEO_CHROMA_PIXEL_FORMATS = {
     "4:2:0": "yuv420p",
 }
 
-def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict:
-    """Ask the FFmpeg container to run ffmpeg on files inside SHARED_DATA_DIR."""
+def run_ffmpeg_job(
+    input_path: Path,
+    output_path: Path,
+    args: list[str],
+    input_args: list[str] | None = None,
+    endpoint: Literal["run", "visualize"] = "run",
+) -> dict:
+    """Ask the media worker to process files inside SHARED_DATA_DIR."""
     SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
         "input_path": str(input_path),
         "output_path": str(output_path),
         "args": args,
     }
+    if input_args:
+        payload["input_args"] = input_args
     req = urllib.request.Request(
-        f"{FFMPEG_SERVICE_URL}/run",
+        f"{FFMPEG_SERVICE_URL}/{endpoint}",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -52,7 +61,8 @@ def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict
             result = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise HTTPException(status_code=502, detail=f"FFmpeg worker error: {detail}")
+        status_code = exc.code if exc.code in {400, 422, 504} else 502
+        raise HTTPException(status_code=status_code, detail=f"FFmpeg worker error: {detail}")
     except urllib.error.URLError as exc:
         raise HTTPException(status_code=503, detail=f"Cannot reach FFmpeg container: {exc.reason}")
 
@@ -64,8 +74,10 @@ def run_ffmpeg_job(input_path: Path, output_path: Path, args: list[str]) -> dict
     return result
 
 
-def run_ffprobe_job(input_path: Path) -> dict:
+def run_ffprobe_job(input_path: Path, include_motion_vectors: bool = False) -> dict:
     payload = {"input_path": str(input_path)}
+    if include_motion_vectors:
+        payload["include_motion_vectors"] = True
     req = urllib.request.Request(
         f"{FFMPEG_SERVICE_URL}/probe",
         data=json.dumps(payload).encode("utf-8"),
@@ -93,6 +105,14 @@ def run_ffprobe_job(input_path: Path) -> dict:
     if not isinstance(metadata, dict):
         raise HTTPException(status_code=502, detail="FFprobe worker returned invalid metadata")
     return metadata
+
+
+def _has_motion_vector_data(metadata: dict) -> bool:
+    return any(
+        side_data.get("side_data_type") == "Motion vectors"
+        for frame in metadata.get("frames", [])
+        for side_data in frame.get("side_data_list", [])
+    )
 
 
 def _as_int(value) -> int | None:
@@ -326,6 +346,64 @@ def video_chroma_subsampling(
             shutil.rmtree(job_dir)
 
 
+@app.post("/video/yuv-histogram")
+def yuv_histogram_video(video: UploadFile = File(...)):
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-yuv-histogram-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    output_path = job_dir / "yuv_histogram.mp4"
+    response_ready = False
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        run_ffmpeg_job(
+            input_path,
+            output_path,
+            [
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-vf",
+                (
+                    "histogram=display_mode=parade:levels_mode=linear:components=7:"
+                    "level_height=240:scale_height=24:colors_mode=coloronblack"
+                ),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+            ],
+        )
+        if not output_path.is_file():
+            raise HTTPException(status_code=500, detail="YUV histogram video not found")
+
+        response = FileResponse(
+            output_path,
+            media_type="video/mp4",
+            filename="yuv_histogram.mp4",
+            background=BackgroundTask(shutil.rmtree, job_dir),
+        )
+        response_ready = True
+        return response
+    finally:
+        if not response_ready:
+            shutil.rmtree(job_dir)
+
+
 @app.post("/video/info")
 def probe_video(video: UploadFile = File(...)):
     video_bytes = video.file.read()
@@ -428,6 +506,60 @@ def video_tracks(video: UploadFile = File(...)):
         }
     finally:
         shutil.rmtree(job_dir)
+
+
+@app.post("/video/codec-visualization")
+def visualize_codec_data(video: UploadFile = File(...)):
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-codec-visualization-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    output_path = job_dir / "codec_visualization.mp4"
+    response_ready = False
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        input_metadata = run_ffprobe_job(input_path)
+        input_streams = input_metadata.get("streams", [])
+        if not any(stream.get("codec_type") == "video" for stream in input_streams):
+            raise HTTPException(status_code=422, detail="Uploaded file contains no video stream")
+
+        motion_metadata = run_ffprobe_job(input_path, include_motion_vectors=True)
+        if not _has_motion_vector_data(motion_metadata):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "The input decoder did not expose genuine motion-vector data; "
+                    "codec visualization cannot be generated for this video"
+                ),
+            )
+
+        run_ffmpeg_job(
+            input_path,
+            output_path,
+            [],
+            endpoint="visualize",
+        )
+        if not output_path.is_file():
+            raise HTTPException(status_code=500, detail="FFmpeg output video not found")
+
+        response = FileResponse(
+            output_path,
+            media_type="video/mp4",
+            filename="codec_motion_visualization.mp4",
+            background=BackgroundTask(shutil.rmtree, job_dir),
+        )
+        response_ready = True
+        return response
+    finally:
+        if not response_ready:
+            shutil.rmtree(job_dir)
 
 
 @app.post("/video/multitrack")

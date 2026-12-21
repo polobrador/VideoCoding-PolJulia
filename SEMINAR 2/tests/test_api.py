@@ -278,6 +278,63 @@ def test_video_chroma_rejects_empty_video(client, monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_yuv_histogram_endpoint_uses_ffmpeg_worker_and_cleans_up(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        assert input_path.read_bytes() == b"big-buck-bunny-video"
+        assert input_path.suffix == ".mp4"
+        assert args == [
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-vf",
+            (
+                "histogram=display_mode=parade:levels_mode=linear:components=7:"
+                "level_height=240:scale_height=24:colors_mode=coloronblack"
+            ),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+        ]
+        output_path.write_bytes(b"yuv-histogram-video")
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/yuv-histogram",
+        files={"video": ("big-buck-bunny.mp4", b"big-buck-bunny-video", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-disposition"].endswith(
+        'filename="yuv_histogram.mp4"'
+    )
+    assert response.content == b"yuv-histogram-video"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_yuv_histogram_endpoint_rejects_empty_video(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    response = client.post(
+        "/video/yuv-histogram",
+        files={"video": ("big-buck-bunny.mp4", b"", "video/mp4")},
+    )
+
+    assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_video_probe_returns_ffprobe_metadata(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
     ffprobe_data = {
@@ -319,7 +376,7 @@ def test_video_probe_returns_ffprobe_metadata(client, monkeypatch, tmp_path):
 
     monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
     response = client.post(
-        "/video/probe",
+        "/video/info",
         files={"video": ("big_buck_bunny.mov", b"big-buck-bunny-video", "video/quicktime")},
     )
 
@@ -365,7 +422,7 @@ def test_video_probe_rejects_upload_without_video_stream(client, monkeypatch, tm
     )
 
     response = client.post(
-        "/video/probe",
+        "/video/info",
         files={"video": ("audio-only.mp4", b"audio-file", "video/mp4")},
     )
 
@@ -376,7 +433,7 @@ def test_video_probe_rejects_upload_without_video_stream(client, monkeypatch, tm
 def test_video_probe_rejects_empty_upload(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
     response = client.post(
-        "/video/probe",
+        "/video/info",
         files={"video": ("empty.mp4", b"", "video/mp4")},
     )
 
@@ -411,7 +468,7 @@ def test_video_tracks_returns_count_and_codec_for_every_track(
 
     monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
     response = client.post(
-        "/video/tracks",
+        "/video/track-counter",
         files={"video": ("multitrack.mp4", b"multitrack-video", "video/mp4")},
     )
 
@@ -433,11 +490,71 @@ def test_video_tracks_returns_count_and_codec_for_every_track(
 def test_video_tracks_rejects_empty_upload(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
     response = client.post(
-        "/video/tracks",
+        "/video/track-counter",
         files={"video": ("empty.mp4", b"", "video/mp4")},
     )
 
     assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_codec_visualization_requires_real_motion_vectors(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    ffprobe_calls = []
+
+    def fake_run_ffprobe_job(input_path, include_motion_vectors=False):
+        ffprobe_calls.append(include_motion_vectors)
+        if include_motion_vectors:
+            return {
+                "frames": [
+                    {"side_data_list": [{"side_data_type": "Motion vectors"}]},
+                ]
+            }
+        return {"streams": [{"codec_type": "video", "codec_name": "h264"}]}
+
+    def fake_run_ffmpeg_job(
+        input_path, output_path, args, input_args=None, endpoint="run"
+    ):
+        assert endpoint == "visualize"
+        assert input_args is None
+        assert args == []
+        output_path.write_bytes(b"codec-visualization")
+
+    monkeypatch.setattr(main, "run_ffprobe_job", fake_run_ffprobe_job)
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/codec-visualization",
+        files={"video": ("video.mp4", b"video-data", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.content == b"codec-visualization"
+    assert ffprobe_calls == [False, True]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_codec_visualization_rejects_video_without_motion_vector_data(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path, include_motion_vectors=False: (
+            {"frames": []}
+            if include_motion_vectors
+            else {"streams": [{"codec_type": "video", "codec_name": "rawvideo"}]}
+        ),
+    )
+
+    response = client.post(
+        "/video/codec-visualization",
+        files={"video": ("intra-only.mp4", b"video-data", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert "genuine motion-vector data" in response.json()["detail"]
     assert list(tmp_path.iterdir()) == []
 
 
