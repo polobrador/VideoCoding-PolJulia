@@ -8,6 +8,7 @@ from urllib.request import Request, urlopen
 
 import ffmpeg
 import numpy as np
+import pytest
 
 
 def test_codec_overlay_uses_motion_vector_block_geometry():
@@ -366,3 +367,24 @@ def test_visualize_worker_rejects_missing_motion_vector_data(monkeypatch, tmp_pa
 
     assert result["error"] == "No motion vectors"
     assert not output_path.exists()
+
+
+def test_worker_parser_rejects_invalid_request_shapes(monkeypatch, tmp_path):
+    monkeypatch.setattr(ffmpeg, "DATA_DIR", tmp_path.resolve())
+
+    with pytest.raises(ValueError, match="JSON request must be an object"):
+        ffmpeg.parse_worker_request([], "/run")
+    with pytest.raises(ValueError, match="'args' must be a list of strings"):
+        ffmpeg.parse_worker_request(
+            {"input_path": "input.mp4", "output_path": "output.mp4", "args": "bad"},
+            "/run",
+        )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        ffmpeg.parse_worker_request(
+            {
+                "input_path": "input.mp4",
+                "include_motion_vectors": True,
+                "include_frames": True,
+            },
+            "/probe",
+        )
