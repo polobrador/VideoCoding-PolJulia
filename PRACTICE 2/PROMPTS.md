@@ -87,4 +87,4 @@ Added a responsive browser dashboard served by the Practice 2 FastAPI app, with 
 
 ## Answer 9
 
-Prepared a `refactor-only` branch based on `main`, carrying the Practice 2 refactor without the contact-sheet endpoint or its tests. The branch is isolated for review; the contact-sheet PR branch and local dirty state were left untouched.
+Applied the Practice 2 refactor on a branch based on `main` and fast-forwarded local `main` to it. The contact-sheet endpoint and its tests were excluded. The contact-sheet feature branch and its dirty worktree were left untouched.
