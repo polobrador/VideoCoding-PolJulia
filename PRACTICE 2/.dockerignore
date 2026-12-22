@@ -19,6 +19,13 @@ dist/
 # Local runtime output
 output/
 *.log
+hls/
+codec_wars/
+capture_test.png
+
+# Local browser profile and source media are not part of the application image
+.capture-profile/
+BigBuckBunny_320x180.mp4
 
 # Local secrets and credentials
 .env

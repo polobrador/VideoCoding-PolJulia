@@ -70,3 +70,11 @@ Implemented and tested the encoding-ladder endpoint, including profile handling,
 ## Answer 7
 
 Added HLS packaging with master and rendition playlists, served segments, a web player with manual and adaptive quality selection, and package deletion. Added API coverage and usage instructions in `HLS.md`. All 137 Practice 2 tests passed (2 skipped). No video/GIF was captured: Safari and screen capture are available, but the Docker daemon was unavailable, so no real HLS stream could be played for recording.
+
+## Prompt 8
+
+> [[PLAN]] okei, for the next part i need to create a proper frontend that looks and feels usable to use all the endpoints. i leave the language election to you, use the one you think is more suited for this matter. make first a working frontend, then we'll further tweak it together. remember to stay inside of practice 2
+
+## Answer 8
+
+Added a responsive browser dashboard served by the Practice 2 FastAPI app, with forms for the image, video, codec, ladder, HLS, and analysis endpoints, plus JSON output, media previews/downloads, and HLS player/package actions. Added frontend route and workflow-catalog tests. Changes are confined to `PRACTICE 2/`.

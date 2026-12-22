@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from pathlib import Path
 from starlette.background import BackgroundTask
@@ -1485,3 +1486,18 @@ def battle(file: UploadFile = File(...), target_size: int = Query(default=10000,
         "ssim_jpeg": mjpeg_result["ssim"] if mjpeg_result["ssim"] is not None else 0,
         "ssim_jpeg2000": jp2_result["ssim"] if jp2_result["ssim"] is not None else 0,
     }
+
+
+FRONTEND_DIR = Path(__file__).parent / "frontend"
+
+
+@app.get("/", include_in_schema=False)
+def frontend_home():
+    return FileResponse(FRONTEND_DIR / "index.html")
+
+
+app.mount(
+    "/assets",
+    StaticFiles(directory=FRONTEND_DIR, html=False),
+    name="frontend-assets",
+)

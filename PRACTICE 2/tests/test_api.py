@@ -18,6 +18,45 @@ def client():
     return TestClient(main.app)
 
 
+def test_frontend_home_and_assets_are_served(client):
+    home = client.get("/")
+    script = client.get("/assets/app.js")
+    styles = client.get("/assets/styles.css")
+
+    assert home.status_code == 200
+    assert "Codec Lab | Practice 2" in home.text
+    assert script.status_code == 200
+    assert "async function handleSubmit" in script.text
+    assert styles.status_code == 200
+    assert ".app-shell" in styles.text
+
+
+def test_frontend_catalog_covers_practice2_api_workflows(client):
+    script = client.get("/assets/app.js").text
+
+    for endpoint in [
+        "/color/rgb_to_yuv",
+        "/image/resize",
+        "/image/chroma",
+        "/jpeg/encode",
+        "/battle",
+        "/video/resize",
+        "/video/chroma",
+        "/video/convert",
+        "/video/ladder",
+        "/video/ladder/hls",
+        "/video/yuv-histogram",
+        "/video/GOP-explorer",
+        "/video/info",
+        "/video/track-counter",
+        "/video/codec-visualization",
+        "/video/multitrack",
+    ]:
+        assert endpoint in script
+    assert "player_url" in script
+    assert "delete_url" in script
+
+
 def jpeg_bytes():
     image = np.random.default_rng(42).integers(0, 256, (32, 32, 3), dtype=np.uint8)
     ok, encoded = cv2.imencode(".jpg", image)
