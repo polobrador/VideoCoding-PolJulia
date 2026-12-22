@@ -88,3 +88,27 @@ Added a responsive browser dashboard served by the Practice 2 FastAPI app, with 
 ## Answer 9
 
 Applied the Practice 2 refactor on a branch based on `main` and fast-forwarded local `main` to it. The contact-sheet endpoint and its tests were excluded. The contact-sheet feature branch and its dirty worktree were left untouched.
+
+## Prompt 10
+
+> pol@Pols-MacBook-Air PRACTICE 2 % git branch
+>   exercise-6
+> * feature/video-contact-sheet
+> + main
+> + refactor-only
+>
+> I WANT TO WORK ON MY ORIGINAL DIRECTORY, IT NOW DOESNT LET ME CHECKOUT TO MAIN BECAUSE YOU FUCKED UP CREATING A FULL COPY OR WHATEVER, FIX IT, I WANT TO BE ABLE TO USE MAIN IN THIS DIRECTORY, NOT THE ONE YOU CREATED
+
+## Answer 10
+
+Removed the generated worktrees and switched the original repository directory to `main`. Preserved generated/untracked worktree files outside the repository before switching; existing unrelated staged and untracked files in the original directory were left in place. Fixed `Dockerfile.ffmpeg` to copy the worker request module into the image, resolving the reported `ModuleNotFoundError`.
+
+## Prompt 11
+
+> in the resize image endpoint is not leting me execute, it asks me to introduce a valid number, im putting 0.5, it should work
+>
+> try to fix it, is not working now
+
+## Answer 11
+
+Set the image resize ratio field to `step: "any"` so decimal values such as `0.5` pass native browser number validation. Added a frontend catalog assertion to prevent regressions.

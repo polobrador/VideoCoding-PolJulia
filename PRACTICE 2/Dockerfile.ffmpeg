@@ -9,5 +9,6 @@ RUN pip install --no-cache-dir av==19.1.0 numpy Pillow
 
 WORKDIR /app
 COPY ffmpeg.py /app/ffmpeg.py
+COPY services/worker_request.py /app/services/worker_request.py
 
 CMD ["python", "/app/ffmpeg.py"]

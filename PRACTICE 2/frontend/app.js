@@ -21,7 +21,7 @@ const tools = [
     description: "Scale an image by a ratio and preview the result.",
     endpoint: "/image/resize",
     file: { name: "image", label: "Image file", accept: "image/*" },
-    fields: [{ name: "ratio", label: "Scale ratio", type: "number", min: 0.01, step: 0.1, value: 0.5 }],
+    fields: [{ name: "ratio", label: "Scale ratio", type: "number", min: 0.01, step: "any", value: 0.5 }],
   },
   {
     id: "image-chroma",

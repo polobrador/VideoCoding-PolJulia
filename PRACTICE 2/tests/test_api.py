@@ -55,6 +55,7 @@ def test_frontend_catalog_covers_practice2_api_workflows(client):
         assert endpoint in script
     assert "player_url" in script
     assert "delete_url" in script
+    assert 'label: "Scale ratio", type: "number", min: 0.01, step: "any"' in script
 
 
 def jpeg_bytes():
