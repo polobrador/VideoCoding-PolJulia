@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import shutil
@@ -1113,6 +1114,101 @@ def probe_video(video: UploadFile = File(...)):
         }
     finally:
         shutil.rmtree(job_dir)
+
+
+@app.post("/video/contact-sheet")
+def create_video_contact_sheet(
+    video: UploadFile = File(...),
+    count: int = Query(
+        default=6,
+        ge=2,
+        le=20,
+        description="Number of evenly spaced thumbnails (2–20)",
+    ),
+):
+    """Extract evenly spaced video frames and combine them into a JPEG contact sheet."""
+    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    job_dir = Path(tempfile.mkdtemp(prefix="video-contact-sheet-", dir=SHARED_DATA_DIR))
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
+        suffix = ".mp4"
+
+    input_path = job_dir / f"input{suffix}"
+    output_path = job_dir / "contact_sheet.jpg"
+    response_ready = False
+    try:
+        with input_path.open("wb") as input_file:
+            shutil.copyfileobj(video.file, input_file)
+        if input_path.stat().st_size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+
+        metadata = run_ffprobe_job(input_path)
+        video_stream = next(
+            (
+                stream
+                for stream in metadata.get("streams", [])
+                if stream.get("codec_type") == "video"
+            ),
+            None,
+        )
+        if video_stream is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Uploaded file contains no video stream",
+            )
+
+        duration = _as_float(
+            video_stream.get("duration") or metadata.get("format", {}).get("duration")
+        )
+        if duration is None or duration <= 0:
+            raise HTTPException(
+                status_code=422,
+                detail="FFprobe could not determine a positive video duration",
+            )
+
+        columns = math.ceil(math.sqrt(count))
+        rows = math.ceil(count / columns)
+        sampling_rate = count / duration
+        filter_graph = (
+            "setpts=PTS-STARTPTS,"
+            f"fps={sampling_rate:.12g},"
+            "scale=320:180:force_original_aspect_ratio=decrease,"
+            "pad=320:180:(ow-iw)/2:(oh-ih)/2:color=black,"
+            "setsar=1,"
+            f"tile={columns}x{rows}:nb_frames={count}:padding=8:margin=8"
+        )
+        run_ffmpeg_job(
+            input_path,
+            output_path,
+            [
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                filter_graph,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+            ],
+        )
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise HTTPException(
+                status_code=422,
+                detail="FFmpeg could not extract decodable frames from the uploaded video",
+            )
+
+        response = FileResponse(
+            output_path,
+            media_type="image/jpeg",
+            filename="video_contact_sheet.jpg",
+            background=BackgroundTask(shutil.rmtree, job_dir),
+        )
+        response_ready = True
+        return response
+    finally:
+        if not response_ready:
+            shutil.rmtree(job_dir)
 
 
 @app.post("/video/track-counter")

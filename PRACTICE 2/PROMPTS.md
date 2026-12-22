@@ -78,3 +78,13 @@ Added HLS packaging with master and rendition playlists, served segments, a web 
 ## Answer 8
 
 Added a responsive browser dashboard served by the Practice 2 FastAPI app, with forms for the image, video, codec, ladder, HLS, and analysis endpoints, plus JSON output, media previews/downloads, and HLS player/package actions. Added frontend route and workflow-catalog tests. Changes are confined to `PRACTICE 2/`.
+
+## Prompt 9
+
+> https://github.com/polobrador/VideoCoding-PolJulia/issues/2#issue-7180404100
+>
+> for te next task, i need you to implement this new feature
+
+## Answer 9
+
+Implemented `POST /video/contact-sheet` with a default of 6 evenly spaced thumbnails and a validated range of 2–20. FFprobe supplies the video duration; the FFmpeg worker samples frames and tiles them into a downloadable JPEG. Added the endpoint to the Practice 2 frontend and tests for default/custom counts, validation, empty/audio-only inputs, missing duration, extraction and worker failures, cleanup, and OpenAPI documentation. The full test suite and live short-clip/BBB checks passed.

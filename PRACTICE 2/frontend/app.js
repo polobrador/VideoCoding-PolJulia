@@ -144,6 +144,16 @@ const tools = [
     file: { name: "video", label: "Video file", accept: "video/*,.mkv,.avi,.mov" },
   },
   {
+    id: "contact-sheet",
+    group: "VIDEO ANALYSIS",
+    title: "Contact sheet",
+    icon: "▦",
+    description: "Create a JPEG preview from evenly spaced video frames.",
+    endpoint: "/video/contact-sheet",
+    file: { name: "video", label: "Video file", accept: "video/*,.mkv,.avi,.mov" },
+    fields: [{ name: "count", label: "Thumbnail count (2–20)", type: "number", min: 2, max: 20, value: 6 }],
+  },
+  {
     id: "tracks",
     group: "VIDEO ANALYSIS",
     title: "Track counter",

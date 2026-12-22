@@ -45,6 +45,7 @@ def test_frontend_catalog_covers_practice2_api_workflows(client):
         "/video/convert",
         "/video/ladder",
         "/video/ladder/hls",
+        "/video/contact-sheet",
         "/video/yuv-histogram",
         "/video/GOP-explorer",
         "/video/info",
@@ -1109,6 +1110,190 @@ def test_video_probe_rejects_empty_upload(client, monkeypatch, tmp_path):
     )
 
     assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_count", "expected_tile"),
+    [
+        ("", 6, "tile=3x2:nb_frames=6"),
+        ("?count=9", 9, "tile=3x3:nb_frames=9"),
+    ],
+)
+def test_video_contact_sheet_generates_requested_thumbnail_count(
+    client, monkeypatch, tmp_path, query, expected_count, expected_tile
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {
+            "streams": [
+                {"codec_type": "video", "duration": "12.0"},
+            ],
+            "format": {"duration": "12.0"},
+        },
+    )
+    args_seen = []
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        assert input_path.read_bytes() == b"contact-sheet-source"
+        assert input_path.suffix == ".mov"
+        assert args[:3] == ["-map", "0:v:0", "-an"]
+        assert args[args.index("-frames:v") + 1] == "1"
+        filter_graph = args[args.index("-vf") + 1]
+        assert f"fps={expected_count / 12:g}" in filter_graph
+        assert expected_tile in filter_graph
+        assert "scale=320:180:force_original_aspect_ratio=decrease" in filter_graph
+        args_seen.extend(args)
+        output_path.write_bytes(jpeg_bytes())
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        f"/video/contact-sheet{query}",
+        files={
+            "video": (
+                "source.mov",
+                b"contact-sheet-source",
+                "video/quicktime",
+            )
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.headers["content-disposition"].endswith(
+        'filename="video_contact_sheet.jpg"'
+    )
+    assert response.content.startswith(b"\xff\xd8")
+    assert args_seen
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_is_documented_in_openapi(client):
+    schema = client.get("/openapi.json").json()
+    operation = schema["paths"]["/video/contact-sheet"]["post"]
+    count_parameter = next(
+        parameter
+        for parameter in operation["parameters"]
+        if parameter["name"] == "count"
+    )
+
+    assert count_parameter["schema"]["default"] == 6
+    assert count_parameter["schema"]["minimum"] == 2
+    assert count_parameter["schema"]["maximum"] == 20
+
+
+@pytest.mark.parametrize("count", [1, 21, 0, -1])
+def test_video_contact_sheet_rejects_out_of_range_count(client, tmp_path, count):
+    response = client.post(
+        f"/video/contact-sheet?count={count}",
+        files={"video": ("source.mp4", b"video-data", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_rejects_empty_upload(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+
+    response = client.post(
+        "/video/contact-sheet",
+        files={"video": ("empty.mp4", b"", "video/mp4")},
+    )
+
+    assert response.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_rejects_audio_only_input(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "audio"}]},
+    )
+
+    response = client.post(
+        "/video/contact-sheet",
+        files={"video": ("audio.mp4", b"audio-data", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_reports_missing_duration(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {"streams": [{"codec_type": "video"}], "format": {}},
+    )
+
+    response = client.post(
+        "/video/contact-sheet",
+        files={"video": ("source.mp4", b"video-data", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert "positive video duration" in response.json()["detail"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_reports_extraction_failure_and_cleans_up(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {
+            "streams": [{"codec_type": "video", "duration": "3.5"}],
+            "format": {},
+        },
+    )
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        return None
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/contact-sheet?count=2",
+        files={"video": ("no-frames.mp4", b"unreadable-video", "video/mp4")},
+    )
+
+    assert response.status_code == 422
+    assert "could not extract decodable frames" in response.json()["detail"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_cleans_up_after_worker_error(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {
+            "streams": [{"codec_type": "video", "duration": "3.5"}],
+            "format": {},
+        },
+    )
+    monkeypatch.setattr(
+        main,
+        "run_ffmpeg_job",
+        lambda input_path, output_path, args: (_ for _ in ()).throw(
+            main.HTTPException(status_code=500, detail="FFmpeg extraction failed")
+        ),
+    )
+
+    response = client.post(
+        "/video/contact-sheet",
+        files={"video": ("broken.mp4", b"bad-video", "video/mp4")},
+    )
+
+    assert response.status_code == 500
+    assert response.json()["detail"] == "FFmpeg extraction failed"
     assert list(tmp_path.iterdir()) == []
 
 
