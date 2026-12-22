@@ -7,7 +7,6 @@ import tempfile
 import uuid
 import urllib.request
 import zipfile
-from collections import Counter
 from fractions import Fraction
 from typing import Literal
 import cv2
@@ -20,8 +19,23 @@ from pathlib import Path
 from starlette.background import BackgroundTask
 
 from services.color import ColorTranslator
+from services.codec_battle import evaluate_codec_sweep
 from services.jpeg.codec import jpeg_decode, jpeg_encode
 from services.metrics import calculate_psnr, calculate_ssim
+from services.video_job import UploadedVideoJob
+from services.video_encoding import (
+    HLS_AUDIO_BITRATE_KBPS,
+    HLS_SEGMENT_DURATION_SECONDS,
+    VIDEO_CODEC_OPTIONS,
+    VIDEO_LADDER_PROFILES,
+    hls_master_playlist,
+    ladder_output_dimensions,
+    ladder_video_encode_args,
+    package_hls_profile as _package_hls_profile,
+    select_video_ladder_profiles,
+    validate_multitrack_output as _validate_multitrack_output,
+    validate_multitrack_source as _validate_multitrack_source,
+)
 
 
 app = FastAPI()
@@ -37,111 +51,6 @@ VIDEO_CHROMA_PIXEL_FORMATS = {
     "4:2:2": "yuv422p",
     "4:2:0": "yuv420p",
 }
-VIDEO_CODEC_OPTIONS = {
-    "vp8": {
-        "encoder": "libvpx",
-        "extension": "webm",
-        "audio_encoder": "libopus",
-        "args": ["-deadline", "good", "-cpu-used", "4", "-crf", "30", "-b:v", "0"],
-    },
-    "vp9": {
-        "encoder": "libvpx-vp9",
-        "extension": "webm",
-        "audio_encoder": "libopus",
-        "args": ["-deadline", "good", "-cpu-used", "4", "-crf", "30", "-b:v", "0"],
-    },
-    "h265": {
-        "encoder": "libx265",
-        "extension": "mp4",
-        "audio_encoder": "aac",
-        "args": ["-preset", "medium", "-crf", "28"],
-    },
-    "av1": {
-        "encoder": "libaom-av1",
-        "extension": "mp4",
-        "audio_encoder": "aac",
-        "args": ["-cpu-used", "6", "-crf", "30", "-b:v", "0"],
-    },
-}
-VIDEO_LADDER_PROFILES = {
-    "1080p": {"height": 1080, "bitrate_kbps": 5000},
-    "720p": {"height": 720, "bitrate_kbps": 2800},
-    "480p": {"height": 480, "bitrate_kbps": 1400},
-    "360p": {"height": 360, "bitrate_kbps": 800},
-}
-HLS_SEGMENT_DURATION_SECONDS = 4
-HLS_AUDIO_BITRATE_KBPS = 128
-
-
-def select_video_ladder_profiles(profiles: list[str] | None) -> list[str]:
-    selected_profiles = profiles or list(VIDEO_LADDER_PROFILES)
-    if (
-        len(selected_profiles) > len(VIDEO_LADDER_PROFILES)
-        or len(set(selected_profiles)) != len(selected_profiles)
-        or any(profile not in VIDEO_LADDER_PROFILES for profile in selected_profiles)
-    ):
-        raise HTTPException(
-            status_code=422,
-            detail="Profiles must be unique values from 1080p, 720p, 480p, and 360p",
-        )
-    return selected_profiles
-
-
-def ladder_video_encode_args(profile_settings: dict) -> list[str]:
-    bitrate = profile_settings["bitrate_kbps"]
-    scale_filter = (
-        f"scale=w='min(iw,1920)':h='min(ih,{profile_settings['height']})'"
-        ":force_original_aspect_ratio=decrease:force_divisible_by=2"
-    )
-    return [
-        "-vf",
-        scale_filter,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-b:v",
-        f"{bitrate}k",
-        "-maxrate",
-        f"{bitrate}k",
-        "-bufsize",
-        f"{bitrate * 2}k",
-        "-pix_fmt",
-        "yuv420p",
-    ]
-
-
-def ladder_output_dimensions(
-    video_stream: dict, max_height: int
-) -> tuple[int, int] | None:
-    width = _as_int(video_stream.get("width"))
-    height = _as_int(video_stream.get("height"))
-    if not width or not height or width < 1 or height < 1:
-        return None
-
-    scale = min(1920 / width, max_height / height, 1)
-    return (max(2, int(width * scale) // 2 * 2), max(2, int(height * scale) // 2 * 2))
-
-
-def hls_master_playlist(profiles: list[dict]) -> str:
-    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-INDEPENDENT-SEGMENTS"]
-    for profile in profiles:
-        stream_info = [
-            f"BANDWIDTH={profile['bandwidth_bps']}",
-            f"AVERAGE-BANDWIDTH={profile['average_bandwidth_bps']}",
-            f'NAME="{profile["name"]}"',
-        ]
-        if profile.get("width") and profile.get("height"):
-            stream_info.append(f"RESOLUTION={profile['width']}x{profile['height']}")
-        lines.extend(
-            [
-                f"#EXT-X-STREAM-INF:{','.join(stream_info)}",
-                f"{profile['name']}/index.m3u8",
-            ]
-        )
-    return "\n".join(lines) + "\n"
-
-
 def remove_hls_package(job_dir: Path, hls_root: Path) -> None:
     shutil.rmtree(job_dir)
     try:
@@ -252,6 +161,13 @@ def _as_float(value) -> float | None:
         return None
 
 
+def _first_float(*values) -> float | None:
+    return next(
+        (parsed for value in values if (parsed := _as_float(value)) is not None),
+        None,
+    )
+
+
 def _as_fps(value) -> float | None:
     if not value or value == "N/A":
         return None
@@ -360,23 +276,10 @@ def resize_video(
     if width % 2 or height % 2:
         raise HTTPException(status_code=422, detail="Width and height must be even numbers")
 
-    video_bytes = video.file.read()
-    if not video_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-resize-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    output_path = job_dir / "resized.mp4"
-    response_ready = False
-    try:
-        input_path.write_bytes(video_bytes)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-resize-") as job:
+        output_path = job.output_path("resized.mp4")
         run_ffmpeg_job(
-            input_path,
+            job.input_path,
             output_path,
             [
                 "-vf",
@@ -396,17 +299,11 @@ def resize_video(
         if not output_path.is_file():
             raise HTTPException(status_code=500, detail="FFmpeg output video not found")
 
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type="video/mp4",
             filename="big_buck_bunny_resized.mp4",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/chroma")
@@ -420,23 +317,10 @@ def video_chroma_subsampling(
             detail="Invalid chroma ratio. Choose 4:4:4, 4:2:2, or 4:2:0",
         )
 
-    video_bytes = video.file.read()
-    if not video_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-chroma-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    output_path = job_dir / "chroma_subsampled.mp4"
-    response_ready = False
-    try:
-        input_path.write_bytes(video_bytes)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-chroma-") as job:
+        output_path = job.output_path("chroma_subsampled.mp4")
         run_ffmpeg_job(
-            input_path,
+            job.input_path,
             output_path,
             [
                 "-vf",
@@ -456,17 +340,11 @@ def video_chroma_subsampling(
         if not output_path.is_file():
             raise HTTPException(status_code=500, detail="FFmpeg output video not found")
 
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type="video/mp4",
             filename=f"big_buck_bunny_chroma_{ratio.replace(':', '_')}.mp4",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/convert")
@@ -478,23 +356,10 @@ def convert_video(
     ),
 ):
     """Transcode an uploaded video to the selected codec and return the result."""
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-convert-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
     codec_options = VIDEO_CODEC_OPTIONS[codec]
-    output_path = job_dir / f"converted.{codec_options['extension']}"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        metadata = run_ffprobe_job(input_path)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-convert-") as job:
+        output_path = job.output_path(f"converted.{codec_options['extension']}")
+        metadata = run_ffprobe_job(job.input_path)
         if not any(
             stream.get("codec_type") == "video"
             for stream in metadata.get("streams", [])
@@ -524,7 +389,7 @@ def convert_video(
         if codec_options["extension"] == "mp4":
             args.extend(["-movflags", "+faststart"])
 
-        run_ffmpeg_job(input_path, output_path, args)
+        run_ffmpeg_job(job.input_path, output_path, args)
         if not output_path.is_file():
             raise HTTPException(status_code=500, detail="Converted video not found")
 
@@ -533,17 +398,11 @@ def convert_video(
             if codec_options["extension"] == "webm"
             else "video/mp4"
         )
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type=media_type,
             filename=f"converted_{codec}.{codec_options['extension']}",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/ladder")
@@ -557,22 +416,9 @@ def create_video_ladder(
     """Create a bitrate ladder and return its MP4 renditions in a ZIP archive."""
     selected_profiles = select_video_ladder_profiles(profiles)
 
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-ladder-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    archive_path = job_dir / "encoding-ladder.zip"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        metadata = run_ffprobe_job(input_path)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-ladder-") as job:
+        archive_path = job.output_path("encoding-ladder.zip")
+        metadata = run_ffprobe_job(job.input_path)
         if not any(
             stream.get("codec_type") == "video"
             for stream in metadata.get("streams", [])
@@ -587,9 +433,9 @@ def create_video_ladder(
         for profile in selected_profiles:
             profile_settings = VIDEO_LADDER_PROFILES[profile]
             bitrate = profile_settings["bitrate_kbps"]
-            output_path = job_dir / f"{profile}_{bitrate}k.mp4"
+            output_path = job.output_path(f"{profile}_{bitrate}k.mp4")
             run_ffmpeg_job(
-                input_path,
+                job.input_path,
                 output_path,
                 [
                     "-map",
@@ -630,17 +476,11 @@ def create_video_ladder(
                 json.dumps(manifest, indent=2),
             )
 
-        response = FileResponse(
+        return job.file_response(
             archive_path,
             media_type="application/zip",
             filename="encoding-ladder.zip",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/ladder/hls")
@@ -654,21 +494,16 @@ def create_hls_video_ladder(
     """Package the selected H.264 ladder as playable HLS and return player URLs."""
     selected_profiles = select_video_ladder_profiles(profiles)
     hls_root = SHARED_DATA_DIR / "hls"
-    hls_root.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex
     job_dir = hls_root / job_id
-    job_dir.mkdir()
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
+    with UploadedVideoJob(
+        video,
+        hls_root,
+        "",
+        job_dir=job_dir,
+        remove_empty_parent=True,
+    ) as job:
+        input_path = job.input_path
 
         metadata = run_ffprobe_job(input_path)
         video_stream = next(
@@ -689,90 +524,23 @@ def create_hls_video_ladder(
             stream.get("codec_type") == "audio"
             for stream in metadata.get("streams", [])
         )
-        audio_bitrate = HLS_AUDIO_BITRATE_KBPS if has_audio else 0
         fps = _as_fps(video_stream.get("avg_frame_rate")) or 30.0
         keyframe_interval = max(
             1, round(fps * HLS_SEGMENT_DURATION_SECONDS)
         )
-        profile_manifest = []
-        for profile in selected_profiles:
-            settings = VIDEO_LADDER_PROFILES[profile]
-            profile_dir = job_dir / profile
-            profile_dir.mkdir()
-            playlist_path = profile_dir / "index.m3u8"
-            bitrate = settings["bitrate_kbps"]
-            run_ffmpeg_job(
+        profile_manifest = [
+            _package_hls_profile(
                 input_path,
-                playlist_path,
-                [
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    *ladder_video_encode_args(settings),
-                    "-g",
-                    str(keyframe_interval),
-                    "-keyint_min",
-                    str(keyframe_interval),
-                    "-sc_threshold",
-                    "0",
-                    "-force_key_frames",
-                    f"expr:gte(t,n_forced*{HLS_SEGMENT_DURATION_SECONDS})",
-                    *(
-                        [
-                            "-c:a",
-                            "aac",
-                            "-b:a",
-                            f"{HLS_AUDIO_BITRATE_KBPS}k",
-                        ]
-                        if has_audio
-                        else []
-                    ),
-                    "-f",
-                    "hls",
-                    "-hls_time",
-                    str(HLS_SEGMENT_DURATION_SECONDS),
-                    "-hls_playlist_type",
-                    "vod",
-                    "-hls_flags",
-                    "independent_segments",
-                    "-hls_segment_filename",
-                    str(profile_dir / "segment_%03d.ts"),
-                ],
+                job_dir,
+                job_id,
+                profile,
+                video_stream,
+                has_audio,
+                keyframe_interval,
+                run_ffmpeg_job,
             )
-            if not playlist_path.is_file():
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"FFmpeg HLS playlist for {profile} not found",
-                )
-            segment_names = [
-                line.strip()
-                for line in playlist_path.read_text(encoding="utf-8").splitlines()
-                if line.strip() and not line.startswith("#")
-            ]
-            if not segment_names or any(
-                not re.fullmatch(r"segment_[0-9]{3,}\.ts", name)
-                or not (profile_dir / name).is_file()
-                for name in segment_names
-            ):
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"FFmpeg HLS segments for {profile} are incomplete",
-                )
-
-            dimensions = ladder_output_dimensions(video_stream, settings["height"])
-            profile_data = {
-                "name": profile,
-                "max_height": settings["height"],
-                "video_bitrate_kbps": bitrate,
-                "audio_bitrate_kbps": audio_bitrate,
-                "average_bandwidth_bps": (bitrate + audio_bitrate) * 1000,
-                "bandwidth_bps": (bitrate + audio_bitrate) * 1100,
-                "playlist": f"/hls/{job_id}/{profile}/index.m3u8",
-            }
-            if dimensions:
-                profile_data["width"], profile_data["height"] = dimensions
-            profile_manifest.append(profile_data)
+            for profile in selected_profiles
+        ]
 
         playlist_path = job_dir / "master.m3u8"
         playlist_path.write_text(
@@ -792,7 +560,7 @@ def create_hls_video_ladder(
         )
         input_path.unlink()
 
-        response_ready = True
+        job.keep()
         return {
             "job_id": job_id,
             "player_url": f"/player/{job_id}",
@@ -801,9 +569,6 @@ def create_hls_video_ladder(
             "delete_url": f"/video/ladder/hls/{job_id}",
             "manifest": manifest,
         }
-    finally:
-        if not response_ready:
-            remove_hls_package(job_dir, hls_root)
 
 
 @app.get("/player/{job_id}", response_class=HTMLResponse)
@@ -938,23 +703,10 @@ def delete_hls_video_ladder(job_id: str):
 
 @app.post("/video/yuv-histogram")
 def yuv_histogram_video(video: UploadFile = File(...)):
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-yuv-histogram-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    output_path = job_dir / "yuv_histogram.mp4"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-yuv-histogram-") as job:
+        output_path = job.output_path("yuv_histogram.mp4")
         run_ffmpeg_job(
-            input_path,
+            job.input_path,
             output_path,
             [
                 "-map",
@@ -981,35 +733,17 @@ def yuv_histogram_video(video: UploadFile = File(...)):
         if not output_path.is_file():
             raise HTTPException(status_code=500, detail="YUV histogram video not found")
 
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type="video/mp4",
             filename="yuv_histogram.mp4",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/GOP-explorer")
 def gop_explorer(video: UploadFile = File(...)):
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-gop-explorer-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        metadata = run_ffprobe_job(input_path, include_frames=True)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-gop-explorer-") as job:
+        metadata = run_ffprobe_job(job.input_path, include_frames=True)
         streams = metadata.get("streams", [])
         video_stream = next(
             (stream for stream in streams if stream.get("codec_type") == "video"),
@@ -1049,26 +783,12 @@ def gop_explorer(video: UploadFile = File(...)):
             "size_basis": "FFprobe compressed packet size (pkt_size), in bytes",
             "frames": frames,
         }
-    finally:
-        shutil.rmtree(job_dir)
 
 
 @app.post("/video/info")
 def probe_video(video: UploadFile = File(...)):
-    video_bytes = video.file.read()
-    if not video_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-probe-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    try:
-        input_path.write_bytes(video_bytes)
-        metadata = run_ffprobe_job(input_path)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-probe-") as job:
+        metadata = run_ffprobe_job(job.input_path)
         streams = metadata.get("streams", [])
         video_stream = next(
             (stream for stream in streams if stream.get("codec_type") == "video"),
@@ -1098,8 +818,9 @@ def probe_video(video: UploadFile = File(...)):
                 "bitrate_bps": _as_int(video_stream.get("bit_rate")),
                 "fps": _as_fps(video_stream.get("avg_frame_rate")),
                 "pixel_format": video_stream.get("pix_fmt"),
-                "duration_seconds": _as_float(
-                    video_stream.get("duration") or format_info.get("duration")
+                "duration_seconds": _first_float(
+                    video_stream.get("duration"),
+                    format_info.get("duration"),
                 ),
                 "width": video_stream.get("width"),
                 "height": video_stream.get("height"),
@@ -1112,8 +833,6 @@ def probe_video(video: UploadFile = File(...)):
                 "bitrate_bps": _as_int(format_info.get("bit_rate")),
             },
         }
-    finally:
-        shutil.rmtree(job_dir)
 
 
 @app.post("/video/contact-sheet")
@@ -1127,22 +846,9 @@ def create_video_contact_sheet(
     ),
 ):
     """Extract evenly spaced video frames and combine them into a JPEG contact sheet."""
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-contact-sheet-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    output_path = job_dir / "contact_sheet.jpg"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        metadata = run_ffprobe_job(input_path)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-contact-sheet-") as job:
+        output_path = job.output_path("contact_sheet.jpg")
+        metadata = run_ffprobe_job(job.input_path)
         video_stream = next(
             (
                 stream
@@ -1157,8 +863,9 @@ def create_video_contact_sheet(
                 detail="Uploaded file contains no video stream",
             )
 
-        duration = _as_float(
-            video_stream.get("duration") or metadata.get("format", {}).get("duration")
+        duration = _first_float(
+            video_stream.get("duration"),
+            metadata.get("format", {}).get("duration"),
         )
         if duration is None or duration <= 0:
             raise HTTPException(
@@ -1178,7 +885,7 @@ def create_video_contact_sheet(
             f"tile={columns}x{rows}:nb_frames={count}:padding=8:margin=8"
         )
         run_ffmpeg_job(
-            input_path,
+            job.input_path,
             output_path,
             [
                 "-map",
@@ -1198,35 +905,17 @@ def create_video_contact_sheet(
                 detail="FFmpeg could not extract decodable frames from the uploaded video",
             )
 
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type="image/jpeg",
             filename="video_contact_sheet.jpg",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/track-counter")
 def video_tracks(video: UploadFile = File(...)):
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-tracks-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        metadata = run_ffprobe_job(input_path)
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-tracks-") as job:
+        metadata = run_ffprobe_job(job.input_path)
         streams = metadata.get("streams", [])
         if not streams:
             raise HTTPException(status_code=422, detail="No tracks found in uploaded video")
@@ -1248,33 +937,20 @@ def video_tracks(video: UploadFile = File(...)):
             "tracks": tracks,
             "container": metadata.get("format", {}).get("format_name"),
         }
-    finally:
-        shutil.rmtree(job_dir)
 
 
 @app.post("/video/codec-visualization")
 def visualize_codec_data(video: UploadFile = File(...)):
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-codec-visualization-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    output_path = job_dir / "codec_visualization.mp4"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        input_metadata = run_ffprobe_job(input_path)
+    with UploadedVideoJob(
+        video, SHARED_DATA_DIR, "video-codec-visualization-"
+    ) as job:
+        output_path = job.output_path("codec_visualization.mp4")
+        input_metadata = run_ffprobe_job(job.input_path)
         input_streams = input_metadata.get("streams", [])
         if not any(stream.get("codec_type") == "video" for stream in input_streams):
             raise HTTPException(status_code=422, detail="Uploaded file contains no video stream")
 
-        motion_metadata = run_ffprobe_job(input_path, include_motion_vectors=True)
+        motion_metadata = run_ffprobe_job(job.input_path, include_motion_vectors=True)
         if not _has_motion_vector_data(motion_metadata):
             raise HTTPException(
                 status_code=422,
@@ -1285,7 +961,7 @@ def visualize_codec_data(video: UploadFile = File(...)):
             )
 
         run_ffmpeg_job(
-            input_path,
+            job.input_path,
             output_path,
             [],
             endpoint="visualize",
@@ -1293,59 +969,22 @@ def visualize_codec_data(video: UploadFile = File(...)):
         if not output_path.is_file():
             raise HTTPException(status_code=500, detail="FFmpeg output video not found")
 
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type="video/mp4",
             filename="codec_motion_visualization.mp4",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/video/multitrack")
 def create_multitrack_video(video: UploadFile = File(...)):
-    SHARED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    job_dir = Path(tempfile.mkdtemp(prefix="video-multitrack-", dir=SHARED_DATA_DIR))
-    suffix = Path(video.filename or "").suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".mpeg", ".mpg"}:
-        suffix = ".mp4"
-
-    input_path = job_dir / f"input{suffix}"
-    output_path = job_dir / "multitrack.mp4"
-    response_ready = False
-    try:
-        with input_path.open("wb") as input_file:
-            shutil.copyfileobj(video.file, input_file)
-        if input_path.stat().st_size == 0:
-            raise HTTPException(status_code=400, detail="Uploaded video is empty")
-
-        source_metadata = run_ffprobe_job(input_path)
-        source_streams = source_metadata.get("streams", [])
-        source_video = next(
-            (stream for stream in source_streams if stream.get("codec_type") == "video"),
-            None,
-        )
-        if source_video is None:
-            raise HTTPException(status_code=422, detail="Uploaded file contains no video stream")
-        if not any(stream.get("codec_type") == "audio" for stream in source_streams):
-            raise HTTPException(status_code=422, detail="Uploaded video contains no audio stream")
-
-        source_duration = _as_float(
-            source_video.get("duration")
-            or source_metadata.get("format", {}).get("duration")
-        )
-        if source_duration is None or source_duration < 20:
-            raise HTTPException(
-                status_code=422,
-                detail="Uploaded video must be at least 20 seconds long",
-            )
+    with UploadedVideoJob(video, SHARED_DATA_DIR, "video-multitrack-") as job:
+        output_path = job.output_path("multitrack.mp4")
+        source_metadata = run_ffprobe_job(job.input_path)
+        _validate_multitrack_source(source_metadata)
 
         run_ffmpeg_job(
-            input_path,
+            job.input_path,
             output_path,
             [
                 "-t",
@@ -1392,46 +1031,13 @@ def create_multitrack_video(video: UploadFile = File(...)):
             raise HTTPException(status_code=500, detail="FFmpeg output video not found")
 
         output_metadata = run_ffprobe_job(output_path)
-        output_streams = output_metadata.get("streams", [])
-        stream_types = [stream.get("codec_type") for stream in output_streams]
-        audio_codecs = [
-            stream.get("codec_name")
-            for stream in output_streams
-            if stream.get("codec_type") == "audio"
-        ]
-        stream_summary = [
-            {
-                "type": stream.get("codec_type"),
-                "codec": stream.get("codec_name"),
-                "channels": stream.get("channels"),
-            }
-            for stream in output_streams
-        ]
-        if (
-            len(output_streams) != 4
-            or stream_types.count("video") != 1
-            or stream_types.count("audio") != 3
-            or Counter(audio_codecs) != Counter({"aac": 1, "mp3": 1, "ac3": 1})
-        ):
-            raise HTTPException(
-                status_code=500,
-                detail=(
-                    "FFprobe validation failed: expected one video stream and one each of "
-                    f"AAC, MP3, and AC3 audio streams; found {json.dumps(stream_summary)}"
-                ),
-            )
+        _validate_multitrack_output(output_metadata)
 
-        response = FileResponse(
+        return job.file_response(
             output_path,
             media_type="video/mp4",
             filename="big_buck_bunny_20s_multitrack.mp4",
-            background=BackgroundTask(shutil.rmtree, job_dir),
         )
-        response_ready = True
-        return response
-    finally:
-        if not response_ready:
-            shutil.rmtree(job_dir)
 
 
 @app.post("/jpeg/encode")
@@ -1445,36 +1051,6 @@ def encode_image(file: UploadFile = File(...), quality: int = Query(default=50, 
 
     return {"encoded_size (RLE-symbols)": symbol_count, "psnr": psnr}
 
-def _decode_encoded_image(encoded_path: Path, original_img: np.ndarray) -> np.ndarray | None:
-    """Decode encoded image via OpenCV first, falling back to FFmpeg raw BGR if needed."""
-    decoded = cv2.imread(str(encoded_path), cv2.IMREAD_COLOR)
-    if decoded is not None:
-        return decoded
-
-    # Fallback: decode via FFmpeg container into raw bgr24 bytes
-    raw_path = encoded_path.with_suffix(".bgr")
-    h, w, c = original_img.shape
-    try:
-        run_ffmpeg_job(
-            encoded_path,
-            raw_path,
-            ["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "bgr24"],
-        )
-        if not raw_path.exists():
-            return None
-        raw_bytes = raw_path.read_bytes()
-        expected_bytes = h * w * c
-        if len(raw_bytes) != expected_bytes:
-            print(f"[battle] raw decode size mismatch: got {len(raw_bytes)}, expected {expected_bytes}")
-            return None
-        return np.frombuffer(raw_bytes, dtype=np.uint8).reshape((h, w, c))
-    except Exception as exc:
-        print(f"[battle] ffmpeg fallback decode failed for {encoded_path.name}: {exc}")
-        return None
-    finally:
-        if raw_path.exists():
-            raw_path.unlink(missing_ok=True)
-
 def _evaluate_codec_sweep(
     input_path: Path,
     original_img: np.ndarray,
@@ -1485,68 +1061,20 @@ def _evaluate_codec_sweep(
     target_size: int,
     job_id: str,
 ) -> dict:
-    best: dict | None = None
-    observed_sizes: list[dict] = []
-
-    for idx, val in enumerate(candidates):
-        candidate_path = SHARED_DATA_DIR / f"{job_id}_{codec}_{idx}{ext}"
-        try:
-            args = ["-frames:v", "1", "-c:v", codec, option_flag, val]
-            run_ffmpeg_job(input_path, candidate_path, args)
-
-            if not candidate_path.exists():
-                print(f"[battle] {codec} {option_flag}={val}: output file missing")
-                continue
-
-            size_bytes = candidate_path.stat().st_size
-            observed_sizes.append({"setting": val, "size_bytes": size_bytes})
-            print(f"[battle] {codec} {option_flag}={val} -> {size_bytes} bytes (target={target_size})")
-
-            if size_bytes > target_size:
-                continue
-
-            decoded = _decode_encoded_image(candidate_path, original_img)
-            if decoded is None:
-                print(f"[battle] {codec} {option_flag}={val}: failed to decode {candidate_path.name}")
-                continue
-
-            if decoded.shape != original_img.shape:
-                decoded = cv2.resize(
-                    decoded,
-                    (original_img.shape[1], original_img.shape[0]),
-                    interpolation=cv2.INTER_LINEAR,
-                )
-
-            psnr = float(calculate_psnr(original_img, decoded))
-            ssim = float(calculate_ssim(original_img, decoded))
-
-            if best is None or psnr > best["psnr"]:
-                best = {
-                    "within_target": True,
-                    "setting": val,
-                    "size_bytes": size_bytes,
-                    "psnr": psnr,
-                    "ssim": ssim,
-                }
-        finally:
-            if candidate_path.exists():
-                candidate_path.unlink(missing_ok=True)
-
-    if best is None:
-        smallest = min((item["size_bytes"] for item in observed_sizes), default=None)
-        return {
-            "within_target": False,
-            "setting": None,
-            "size_bytes": None,
-            "psnr": None,
-            "ssim": None,
-            "smallest_observed_bytes": smallest,
-            "observed": observed_sizes,
-            "message": f"No {codec} setting produced a file <= {target_size} bytes.",
-        }
-
-    best["smallest_observed_bytes"] = min((item["size_bytes"] for item in observed_sizes), default=None)
-    return best
+    return evaluate_codec_sweep(
+        input_path,
+        original_img,
+        codec,
+        ext,
+        option_flag,
+        candidates,
+        target_size,
+        job_id,
+        SHARED_DATA_DIR,
+        run_ffmpeg_job,
+        calculate_psnr,
+        calculate_ssim,
+    )
 
 
 @app.post("/battle")

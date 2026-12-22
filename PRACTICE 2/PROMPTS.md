@@ -88,3 +88,19 @@ Added a responsive browser dashboard served by the Practice 2 FastAPI app, with 
 ## Answer 9
 
 Implemented `POST /video/contact-sheet` with a default of 6 evenly spaced thumbnails and a validated range of 2–20. FFprobe supplies the video duration; the FFmpeg worker samples frames and tiles them into a downloadable JPEG. Added the endpoint to the Practice 2 frontend and tests for default/custom counts, validation, empty/audio-only inputs, missing duration, extraction and worker failures, cleanup, and OpenAPI documentation. The full test suite and live short-clip/BBB checks passed.
+
+## Prompt 10
+
+> i want you to evaluate the open pull request and write in the prompts md the review, i will then evaluate your insights and decide if i pull or not
+
+## Answer 10
+
+Reviewed open PR #3 (`Add video contact sheet endpoint`). Found one issue: when FFprobe reports a stream duration such as `"N/A"` while the container format has a valid duration, the endpoint fails to fall back to the format duration and incorrectly returns 422. No automated check runs or GitHub review comments were present at review time. No code changes were made as part of the review.
+
+## Prompt 11
+
+> For the next task, i need to refactor the whole code. Reduce and improve the code. then Measure before and after: lines of code (cloc), test coverage, complexity (radon). i want you to deliver the git diff --stat plus a resulting metrics table
+
+## Answer 11
+
+Refactored repeated video upload and cleanup into a shared job helper; separated video encoding/HLS, codec-battle, and FFmpeg-worker request logic into focused service modules; simplified worker dispatch; and fixed contact-sheet duration fallback when stream duration is `"N/A"`. The Practice 2 suite passed (159 passed, 2 skipped), and coverage rose from 83% to 88%. Radon average cyclomatic complexity improved from B (5.65) to A (4.02). The main and worker entry points shrank by 485 cloc code lines combined; the broader production-source count increased by 91 lines because extracted modules and regression tests add code.

@@ -65,6 +65,46 @@ def jpeg_bytes():
     return encoded.tobytes()
 
 
+def test_video_job_normalizes_unknown_suffix_and_cleans_up(tmp_path):
+    upload = main.UploadFile(filename="source.bin", file=BytesIO(b"video-data"))
+
+    with main.UploadedVideoJob(upload, tmp_path, "video-test-") as job:
+        assert job.input_path.name == "input.mp4"
+        assert job.input_path.read_bytes() == b"video-data"
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_job_paths_require_an_active_context(tmp_path):
+    upload = main.UploadFile(filename="source.mp4", file=BytesIO(b"video-data"))
+    job = main.UploadedVideoJob(upload, tmp_path, "video-test-")
+
+    with pytest.raises(RuntimeError, match="not been started"):
+        _ = job.job_dir
+    with pytest.raises(RuntimeError, match="not been started"):
+        _ = job.input_path
+
+
+def test_video_job_cleanup_preserves_nonempty_parent(tmp_path):
+    job_root = tmp_path / "jobs"
+    job_root.mkdir()
+    sentinel = job_root / "keep.txt"
+    sentinel.write_text("unrelated", encoding="utf-8")
+    upload = main.UploadFile(filename="source.mp4", file=BytesIO(b"video-data"))
+
+    with main.UploadedVideoJob(
+        upload,
+        job_root,
+        "",
+        job_dir=job_root / "job",
+        remove_empty_parent=True,
+    ):
+        pass
+
+    assert sentinel.read_text(encoding="utf-8") == "unrelated"
+    assert list(job_root.iterdir()) == [sentinel]
+
+
 def test_rgb_to_yuv_endpoint(client):
     response = client.post(
         "/color/rgb_to_yuv",
@@ -1167,6 +1207,35 @@ def test_video_contact_sheet_generates_requested_thumbnail_count(
     )
     assert response.content.startswith(b"\xff\xd8")
     assert args_seen
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_video_contact_sheet_falls_back_to_format_duration(
+    client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(main, "SHARED_DATA_DIR", tmp_path)
+    monkeypatch.setattr(
+        main,
+        "run_ffprobe_job",
+        lambda input_path: {
+            "streams": [{"codec_type": "video", "duration": "N/A"}],
+            "format": {"duration": "8.0"},
+        },
+    )
+
+    def fake_run_ffmpeg_job(input_path, output_path, args):
+        filter_graph = args[args.index("-vf") + 1]
+        assert "fps=0.75" in filter_graph
+        output_path.write_bytes(jpeg_bytes())
+
+    monkeypatch.setattr(main, "run_ffmpeg_job", fake_run_ffmpeg_job)
+    response = client.post(
+        "/video/contact-sheet",
+        files={"video": ("source.mp4", b"video-data", "video/mp4")},
+    )
+
+    assert response.status_code == 200
+    assert response.content.startswith(b"\xff\xd8")
     assert list(tmp_path.iterdir()) == []
 
 
