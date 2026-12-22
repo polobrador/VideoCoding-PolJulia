@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101820">
+    <title>Codec Lab | Practice 2</title>
+    <link rel="stylesheet" href="/assets/styles.css">
+    <script src="/assets/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="/" aria-label="Codec Lab home">
+          <span class="brand-mark">C</span>
+          <span><strong>CODEC LAB</strong><small>VIDEO TOOLKIT</small></span>
+        </a>
+        <div class="nav-label">WORKSPACE</div>
+        <nav id="tool-navigation" aria-label="Video tools"></nav>
+        <div class="sidebar-footer">
+          <span class="status-dot"></span>
+          <span>Practice 2 API</span>
+          <a href="/docs" target="_blank" rel="noreferrer">API docs ↗</a>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumb"><span>WORKSPACE</span><span class="crumb-separator">/</span><strong id="current-category">Image lab</strong></div>
+          <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">Open API docs <span>↗</span></a>
+        </header>
+
+        <section class="page-heading">
+          <div>
+            <p class="eyebrow">PRACTICE 02 <span>•</span> MEDIA WORKSPACE</p>
+            <h1 id="page-title">Image lab</h1>
+            <p id="page-description">Explore image transforms and compression tools.</p>
+          </div>
+          <div class="api-indicator"><span class="status-dot"></span> API ready</div>
+        </section>
+
+        <div class="workspace">
+          <section class="tool-panel">
+            <div class="panel-heading">
+              <div class="tool-icon" id="tool-icon">◈</div>
+              <div>
+                <p class="eyebrow" id="tool-category">IMAGE PROCESSING</p>
+                <h2 id="tool-title">Choose a tool</h2>
+              </div>
+            </div>
+            <p class="tool-description" id="tool-description">Select a tool from the left navigation to get started.</p>
+            <form id="tool-form" hidden>
+              <div id="form-fields" class="form-fields"></div>
+              <button class="primary-button" id="submit-button" type="submit">
+                <span id="submit-label">Run operation</span><span aria-hidden="true">→</span>
+              </button>
+            </form>
+            <div class="tip-box">
+              <span class="tip-icon">✳</span>
+              <p><strong>Tip</strong><span>Long videos and high-quality encodes can take a while. Keep this page open while the API processes your request.</span></p>
+            </div>
+          </section>
+
+          <section class="result-panel" aria-live="polite">
+            <div class="result-header">
+              <div><p class="eyebrow">OUTPUT</p><h2>Results</h2></div>
+              <span id="result-state" class="result-state">READY</span>
+            </div>
+            <div id="result-content" class="result-content empty-result">
+              <div class="empty-art"><span>↗</span><i></i><b></b></div>
+              <h3>Your result will appear here</h3>
+              <p>Choose an operation, add your input, and run it to see the output.</p>
+            </div>
+          </section>
+        </div>
+        <footer class="page-footer"><span>CODEC LAB <span class="footer-dot">•</span> PRACTICE 2</span><span>Powered by FastAPI + FFmpeg</span></footer>
+      </main>
+    </div>
+  </body>
+</html>
