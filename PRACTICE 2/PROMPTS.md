@@ -78,3 +78,13 @@ Added HLS packaging with master and rendition playlists, served segments, a web 
 ## Answer 8
 
 Added a responsive browser dashboard served by the Practice 2 FastAPI app, with forms for the image, video, codec, ladder, HLS, and analysis endpoints, plus JSON output, media previews/downloads, and HLS player/package actions. Added frontend route and workflow-catalog tests. Changes are confined to `PRACTICE 2/`.
+
+## Prompt 9
+
+> you applied the last refactor in the branch not in main, i need to merge those changes in main, but not the ones of the pull request, how do io do it
+>
+> cant you do it?
+
+## Answer 9
+
+Prepared a `refactor-only` branch based on `main`, carrying the Practice 2 refactor without the contact-sheet endpoint or its tests. The branch is isolated for review; the contact-sheet PR branch and local dirty state were left untouched.

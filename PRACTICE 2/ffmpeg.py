@@ -10,6 +10,12 @@ from typing import Any, Protocol
 
 import numpy as np
 from PIL import Image, ImageDraw
+from services.worker_request import (
+    WorkerRequest,
+    build_ffmpeg_command,
+    build_probe_command,
+    parse_worker_request as _parse_worker_request,
+)
 
 DATA_DIR = Path(os.environ.get("SHARED_DATA_DIR", "/data")).resolve()
 HOST = "0.0.0.0"
@@ -238,6 +244,10 @@ def resolve_in_data_dir(rel_or_abs_path: str) -> Path:
     return resolved
 
 
+def parse_worker_request(data: dict, path: str) -> WorkerRequest:
+    return _parse_worker_request(data, path, resolve_in_data_dir)
+
+
 class FFmpegHandler(BaseHTTPRequestHandler):
     def _send_json(self, status_code: int, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -253,176 +263,64 @@ class FFmpegHandler(BaseHTTPRequestHandler):
             return
         self._send_json(404, {"error": "Not found"})
 
-    def do_POST(self) -> None:
-        if self.path not in {"/run", "/probe", "/visualize"}:
-            self._send_json(404, {"error": "Not found"})
-            return
-
-        content_length = int(self.headers.get("Content-Length", "0"))
+    def _read_json_body(self) -> dict | None:
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, {"error": "Invalid Content-Length"})
+            return None
         if content_length <= 0:
             self._send_json(400, {"error": "Empty request body"})
-            return
-
+            return None
         try:
             raw_body = self.rfile.read(content_length)
             data = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             self._send_json(400, {"error": f"Invalid JSON: {exc}"})
-            return
+            return None
+        return data
 
-        input_path_str = data.get("input_path")
-        output_path_str = data.get("output_path")
-        args = data.get("args", [])
-        input_args = data.get("input_args", [])
-        is_probe = self.path == "/probe"
-        is_visualize = self.path == "/visualize"
-        include_motion_vectors = data.get("include_motion_vectors", False)
-        include_frames = data.get("include_frames", False)
-
-        if not input_path_str:
-            self._send_json(400, {"error": "'input_path' is required"})
-            return
-
-        if not is_probe and not output_path_str:
-            self._send_json(400, {"error": "'output_path' is required"})
-            return
-
-        if not is_probe and (
-            not isinstance(args, list) or not all(isinstance(a, str) for a in args)
-        ):
-            self._send_json(400, {"error": "'args' must be a list of strings"})
-            return
-        if not is_probe and (
-            not isinstance(input_args, list) or not all(isinstance(a, str) for a in input_args)
-        ):
-            self._send_json(400, {"error": "'input_args' must be a list of strings"})
-            return
-        if is_probe and (
-            not isinstance(include_motion_vectors, bool)
-            or not isinstance(include_frames, bool)
-        ):
-            self._send_json(400, {"error": "Probe options must be booleans"})
-            return
-        if is_probe and include_motion_vectors and include_frames:
-            self._send_json(
-                400,
-                {"error": "'include_motion_vectors' and 'include_frames' cannot be combined"},
-            )
-            return
-
-        try:
-            input_path = resolve_in_data_dir(input_path_str)
-            output_path = None if is_probe else resolve_in_data_dir(output_path_str)
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
-            return
-
-        if not input_path.is_file():
-            self._send_json(404, {"error": f"Input file not found: {input_path}"})
-            return
-
-        if is_probe:
-            cmd = ["ffprobe", "-v", "error"]
-            if include_motion_vectors:
-                cmd.extend(
-                    [
-                        "-flags2",
-                        "+export_mvs",
-                        "-select_streams",
-                        "v:0",
-                        "-read_intervals",
-                        "%+10",
-                        "-show_frames",
-                        "-show_entries",
-                        "frame=best_effort_timestamp_time:frame_side_data=side_data_type",
-                        "-of",
-                        "json",
-                        str(input_path),
-                    ]
-                )
-            elif include_frames:
-                cmd.extend(
-                    [
-                        "-select_streams",
-                        "v:0",
-                        "-show_frames",
-                        "-show_entries",
-                        "stream=codec_type,codec_name:frame=pict_type,pkt_size,best_effort_timestamp_time",
-                        "-of",
-                        "json",
-                        str(input_path),
-                    ]
-                )
-            else:
-                cmd.extend(
-                    [
-                        "-show_entries",
-                        "stream=index,codec_type,codec_name,codec_tag_string,profile,level,bit_rate,avg_frame_rate,pix_fmt,width,height,duration,sample_rate,channels,channel_layout:format=format_name,duration,size,bit_rate",
-                        "-of",
-                        "json",
-                        str(input_path),
-                    ]
-                )
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=600 if include_frames else 60,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                self._send_json(504, {"error": "FFprobe command timed out"})
-                return
-
-            if proc.returncode != 0:
-                self._send_json(
-                    200,
-                    {"returncode": proc.returncode, "stderr": proc.stderr[-2000:]},
-                )
-                return
-
-            try:
-                metadata = json.loads(proc.stdout)
-            except json.JSONDecodeError as exc:
-                self._send_json(500, {"error": f"Invalid FFprobe JSON output: {exc}"})
-                return
-
-            self._send_json(200, {"returncode": 0, "metadata": metadata})
-            return
-
-        if output_path is None:
-            self._send_json(400, {"error": "'output_path' is required"})
-            return
-
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if is_visualize:
-            try:
-                result = create_codec_visualization(input_path, output_path)
-            except CodecVisualizationError as exc:
-                self._send_json(422, {"error": str(exc)})
-                return
-            except subprocess.TimeoutExpired:
-                self._send_json(504, {"error": "FFmpeg command timed out"})
-                return
-            self._send_json(200 if result["returncode"] == 0 else 500, result)
-            return
-
-        # Build ffmpeg command safely without shell=True
-        cmd = [
-            "ffmpeg",
-            "-y",
-            *input_args,
-            "-i",
-            str(input_path),
-            *args,
-            str(output_path),
-        ]
-
+    def _run_probe(self, request: WorkerRequest) -> None:
         try:
             proc = subprocess.run(
-                cmd,
+                build_probe_command(request),
+                capture_output=True,
+                text=True,
+                timeout=600 if request.include_frames else 60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self._send_json(504, {"error": "FFprobe command timed out"})
+            return
+
+        if proc.returncode != 0:
+            self._send_json(
+                200,
+                {"returncode": proc.returncode, "stderr": proc.stderr[-2000:]},
+            )
+            return
+        try:
+            metadata = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            self._send_json(500, {"error": f"Invalid FFprobe JSON output: {exc}"})
+            return
+        self._send_json(200, {"returncode": 0, "metadata": metadata})
+
+    def _run_visualization(self, request: WorkerRequest) -> None:
+        try:
+            result = create_codec_visualization(request.input_path, request.output_path)
+        except CodecVisualizationError as exc:
+            self._send_json(422, {"error": str(exc)})
+            return
+        except subprocess.TimeoutExpired:
+            self._send_json(504, {"error": "FFmpeg command timed out"})
+            return
+        self._send_json(200 if result["returncode"] == 0 else 500, result)
+
+    def _run_ffmpeg(self, request: WorkerRequest) -> None:
+        try:
+            proc = subprocess.run(
+                build_ffmpeg_command(request),
                 capture_output=True,
                 text=True,
                 timeout=600,
@@ -431,16 +329,50 @@ class FFmpegHandler(BaseHTTPRequestHandler):
         except subprocess.TimeoutExpired:
             self._send_json(504, {"error": "FFmpeg command timed out"})
             return
-
         self._send_json(
             200 if proc.returncode == 0 else 500,
             {
                 "returncode": proc.returncode,
-                "output_path": str(output_path),
+                "output_path": str(request.output_path),
                 "stdout": proc.stdout[-2000:],
                 "stderr": proc.stderr[-2000:],
             },
         )
+
+    def do_POST(self) -> None:
+        if self.path not in {"/run", "/probe", "/visualize"}:
+            self._send_json(404, {"error": "Not found"})
+            return
+
+        data = self._read_json_body()
+        if data is None:
+            return
+
+        try:
+            request = parse_worker_request(data, self.path)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+
+        if not request.input_path.is_file():
+            self._send_json(
+                404,
+                {"error": f"Input file not found: {request.input_path}"},
+            )
+            return
+
+        if request.is_probe:
+            self._run_probe(request)
+            return
+
+        if request.output_path is None:
+            self._send_json(400, {"error": "'output_path' is required"})
+            return
+        request.output_path.parent.mkdir(parents=True, exist_ok=True)
+        if request.is_visualize:
+            self._run_visualization(request)
+        else:
+            self._run_ffmpeg(request)
 
     def log_message(self, format: str, *args) -> None:
         # Keep container logs clean; adjust if you want HTTP access logs
